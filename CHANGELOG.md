@@ -1,5 +1,42 @@
 # Changelog
 
+## 0.6.4
+
+- Integrated `XRayTube` as the N=1 cone-beam focal source and `XRayCollimator`
+  as the owner of the vectorized ideal rectangular exposure mask.
+- Preserved geometry-only projector compatibility and existing projection
+  results; all 79 internal reference arrays matched exactly. The reference
+  data used for this comparison are not distributed with this branch.
+
+## 0.6.3
+
+- Added an ideal `XRayDetector` response component for total intensity-mode
+  output, preserving the existing signal array without copying.
+- Kept integral outputs and per-source diagnostics outside detector response;
+  projection geometry, legacy physics conversion, capture behavior, GUI, and
+  serialization remain unchanged.
+- Verified exact equivalence across all 79 frozen original and supplementary
+  reference arrays; no reference data was regenerated.
+
+## 0.6.2
+
+- Extracted prepared-ray primary attenuation integration into `XRayTransportModel`, preserving the existing sampling, Siddon, and mesh integration backends and legacy projection outputs.
+- Verified exact equivalence across all 79 frozen original and supplementary reference arrays; no reference data was regenerated.
+
+## 0.6.1
+
+- Added transient `FocalSpotSamples`, `XRayTube`, and `XRayCollimator` configuration snapshots while keeping `VirtualXRay` as the geometry and serialization authority.
+- Adapted the ideal angular collimator snapshot to the existing projection geometry without changing ray generation, exposure-mask, or projection kernels.
+- Added regression coverage for snapshot consistency, point-source configuration, collimator-only roll, and parallel-mode compatibility.
+
+## 0.6.0
+
+- Defined the physical-model architecture for the 0.6.x refactoring,
+  including explicit boundaries for acquisition
+  configuration, transport, detector response, diagnostics, and presentation.
+- Documented preservation requirements for existing research workflows and legacy `integral`/`intensity` output semantics.
+- Architecture planning only; no new simulation functionality was introduced at this stage.
+
 ## 0.5.2
 
 - Added standalone rectangular collimation controls for field size, reference distance, horizontal and vertical beam steering, and beam roll.

@@ -9,7 +9,7 @@ from dataclasses import dataclass, field, replace
 import logging
 import os
 from time import perf_counter
-from typing import Iterable, Sequence
+from typing import TYPE_CHECKING, Iterable, Sequence
 
 import cv2
 import numpy as np
@@ -17,12 +17,17 @@ import pydicom
 from scipy.ndimage import map_coordinates
 
 from dpVision import Mesh, Volumetric
-from .xraySource import XRaySampleSource, VolumetricXRaySource, MeshXRaySource
+from .xraySource import XRaySampleSource, VolumetricXRaySource
+from .xrayTransport import XRayTransportModel
+from .xrayDetector import XRayDetector
 
 from .xrayPresentation import XRayPresentationModel
 from .xrayHelpers import _normalize_vector, _transform_point, _transform_direction
 
 _log = logging.getLogger(__name__)
+
+if TYPE_CHECKING:
+	from .xrayComponents import XRayCollimator, XRayTube
 
 
 def _ray_box_intersections_vectorized(ray_origins, ray_directions, box_min, box_max):
@@ -609,7 +614,8 @@ class XRayPhysicsModel:
 
 		`output_mode == "intensity"` applies a Beer-Lambert style
 		`I = exp(-integral)` conversion, optionally followed by a cone-beam
-		distance gain term.
+		distance gain term. This is a simplified compatibility signal, not a
+		calibrated photon-fluence or detector-count measurement.
 		"""
 		line_integral = np.asarray(line_integral, dtype=np.float32)
 		distance_gain = self.source_distance_gain(
@@ -680,6 +686,8 @@ class XRayProjectionConfig:
 	presentation_model: XRayPresentationModel | None = None
 	reference_transform: np.ndarray = field(default_factory=_identity_matrix)
 	quality_profile: XRayProjectionQualityProfile | None = None
+	tube_model: XRayTube | None = None
+	collimator_model: XRayCollimator | None = None
 
 	def effective_geometry(self):
 		"""Return the geometry after applying any quality profile override."""
@@ -877,15 +885,13 @@ class XRayScene:
 class XRayProjector:
 	"""Project one or more world-space attenuation sources onto a detector plane."""
 
-	def __init__(self, sample_sources: Iterable[XRaySampleSource]):
-		"""Store the list of sample sources used during projection."""
+	def __init__(self, sample_sources: Iterable[XRaySampleSource], detector=None):
+		"""Store projection sources and the detector response component."""
 		self.sample_sources = list(sample_sources)
 		if not self.sample_sources:
 			raise ValueError("sample_sources must contain at least one X-ray source.")
-		self._source_index_map = {
-			id(source): source_index
-			for source_index, source in enumerate(self.sample_sources)
-		}
+		self.transport_model = XRayTransportModel(self.sample_sources)
+		self.detector = XRayDetector() if detector is None else detector
 
 	def scene_bounds_world(self):
 		"""Return the world-space AABB covering every source registered in the projector."""
@@ -908,16 +914,42 @@ class XRayProjector:
 			+ detector_v_world * float(row_idx)
 		)
 
-	def _ray_definition_world(self, geometry, reference_transform, detector_point_world):
+	def _ray_definition_world(self, geometry, reference_transform, detector_point_world, tube_model=None):
 		"""Return one ray origin and direction in world coordinates."""
 		if geometry.source_position_ref is not None:
-			ray_origin_world = _transform_point(reference_transform, geometry.source_position_ref)
+			if tube_model is None:
+				from .xrayComponents import FocalSpotSamples, XRayTube
+				tube_model = XRayTube(FocalSpotSamples.point(geometry.source_position_ref, "virtual_xray_ref_mm"))
+			ray_origin_world = _transform_point(reference_transform, tube_model.focal_position_mm())
 			ray_direction_world = _normalize_vector(detector_point_world - ray_origin_world)
 			return ray_origin_world, ray_direction_world
 
 		ray_origin_world = detector_point_world
 		ray_direction_world = _normalize_vector(_transform_direction(reference_transform, geometry.ray_direction_ref))
 		return ray_origin_world, ray_direction_world
+
+	@staticmethod
+	def _runtime_components(geometry, tube_model=None, collimator_model=None):
+		"""Resolve component snapshots, adapting geometry-only legacy calls.
+
+		When both sources are present, the component snapshot controls focal origin
+		and collimation; geometry continues to select cone versus parallel mode.
+		"""
+		from .xrayComponents import FocalSpotSamples, XRayCollimator, XRayTube
+		if tube_model is None and geometry.is_cone_beam():
+			tube_model = XRayTube(FocalSpotSamples.point(
+				geometry.source_position_ref, "virtual_xray_ref_mm",
+			))
+		if collimator_model is None:
+			collimator_model = XRayCollimator(
+				beam_geometry=geometry.beam_geometry,
+				enabled=bool(geometry.collimation_enabled),
+			)
+		if tube_model is not None and not isinstance(tube_model, XRayTube):
+			raise TypeError("tube_model must be an XRayTube or None.")
+		if not isinstance(collimator_model, XRayCollimator):
+			raise TypeError("collimator_model must be an XRayCollimator.")
+		return tube_model, collimator_model
 
 	def project_capture(self, config, return_stats=False, progress_callback=None):
 		"""Project one configured scene and return total plus per-source detector outputs."""
@@ -927,13 +959,19 @@ class XRayProjector:
 			geometry=config.effective_geometry(),
 			physics_model=config.physics_model,
 			reference_transform=config.reference_transform,
+			tube_model=config.tube_model,
+			collimator_model=config.collimator_model,
 			return_stats=return_stats,
 			progress_callback=progress_callback,
 		)
 
-	def project(self, geometry, physics_model, reference_transform=None, return_stats=False, progress_callback=None):
+	def project(self, geometry, physics_model, reference_transform=None, return_stats=False, progress_callback=None,
+		tube_model=None, collimator_model=None):
 		"""Project all sample sources through the provided X-ray geometry (vectorized slab marching)."""
 		geometry.validate()
+		tube_model, collimator_model = self._runtime_components(geometry, tube_model, collimator_model)
+		is_cone_beam = geometry.is_cone_beam()
+		focal_position_ref = tube_model.focal_position_mm() if is_cone_beam else None
 		reference_transform = np.eye(4, dtype=np.float32) if reference_transform is None else np.asarray(reference_transform, dtype=np.float32)
 		if reference_transform.shape != (4, 4):
 			raise ValueError("reference_transform must be a 4x4 homogeneous matrix.")
@@ -961,8 +999,8 @@ class XRayProjector:
 		).reshape(n_pixels, 3)
 
 		# Build per-ray origins and normalized directions (H*W, 3)
-		if geometry.source_position_ref is not None:
-			source_world = _transform_point(reference_transform, geometry.source_position_ref).astype(np.float32)
+		if is_cone_beam:
+			source_world = _transform_point(reference_transform, focal_position_ref).astype(np.float32)
 			ray_origins = np.empty((n_pixels, 3), dtype=np.float32)
 			ray_origins[:] = source_world
 			raw_dirs = pixel_centers - source_world
@@ -980,13 +1018,10 @@ class XRayProjector:
 
 		_phase_timings["ray_setup"] = float(perf_counter() - start_time)
 
-		exposure_mask = np.ones((height, width), dtype=bool)
-		if geometry.collimation_enabled:
+		pixel_centers_ref = None
+		if collimator_model.enabled:
 			if not geometry.is_cone_beam():
 				raise ValueError("Physical rectangular collimation is supported only for cone-beam projection.")
-			if geometry.beam_geometry is None:
-				raise ValueError("Physical collimation is enabled but no directional beam geometry is available.")
-			beam = geometry.beam_geometry
 			# Both detector sample positions and beam frame are in reference coordinates;
 			# projection transforms are deliberately not applied a second time here.
 			pixel_centers_ref = (
@@ -994,14 +1029,11 @@ class XRayProjector:
 				+ np.asarray(geometry.detector_u_ref, dtype=np.float32) * col_grid[:, :, np.newaxis]
 				+ np.asarray(geometry.detector_v_ref, dtype=np.float32) * row_grid[:, :, np.newaxis]
 			)
-			rays = pixel_centers_ref - np.asarray(geometry.source_position_ref, dtype=np.float32)
-			axis = np.asarray(beam.beam_axis_ref, dtype=np.float32)
-			horizontal = np.asarray(beam.beam_horizontal_ref, dtype=np.float32)
-			vertical = np.asarray(beam.beam_vertical_ref, dtype=np.float32)
-			forward = np.einsum("...i,i->...", rays, axis)
-			limit_u = forward * (beam.field_width_cm * 5.0 / beam.field_reference_distance_mm)
-			limit_v = forward * (beam.field_height_cm * 5.0 / beam.field_reference_distance_mm)
-			exposure_mask = (forward > 0.0) & (np.abs(np.einsum("...i,i->...", rays, horizontal)) <= limit_u) & (np.abs(np.einsum("...i,i->...", rays, vertical)) <= limit_v)
+		exposure_mask = collimator_model.exposure_mask(
+			pixel_centers_ref,
+			focal_position_ref,
+			detector_shape_hw=(height, width),
+		)
 
 		# Vectorized AABB intersection for all rays
 		_t_aabb_start = perf_counter()
@@ -1043,143 +1075,27 @@ class XRayProjector:
 			t_ends = np.minimum(t_ends, slab_t_ends)
 			hit_mask &= slab_hit_mask & (t_ends > t_starts)
 
-		# Slab marching: one Python iteration per depth step, all active rays batched
 		_phase_timings["depth_clipping"] = float(perf_counter() - _t_depth_start)
-		projection_flat = np.zeros(n_pixels, dtype=np.float32)
-		per_source_projection_flat = [
-			np.zeros(n_pixels, dtype=np.float32)
-			for _ in self.sample_sources
-		]
-		total_sample_count = 0
-		traced_pixels = int(np.sum(hit_mask))
-
-		if traced_pixels > 0:
-			hit_indices = np.where(hit_mask)[0]
-			marched_sources = []
-			direct_sources = []
-			for source in self.sample_sources:
-				if source.uses_direct_integral():
-					direct_sources.append(source)
-					continue
-				marched_sources.append(source)
-
-			has_direct = len(direct_sources) > 0
-			has_marched = len(marched_sources) > 0
-			if has_direct and has_marched:
-				direct_progress_fraction = (0.0, 0.6)
-				marched_progress_fraction = (0.6, 1.0)
-			elif has_direct:
-				direct_progress_fraction = (0.0, 1.0)
-				marched_progress_fraction = (1.0, 1.0)
-			else:
-				direct_progress_fraction = (0.0, 0.0)
-				marched_progress_fraction = (0.0, 1.0)
-
-			_t_direct_start = perf_counter()
-			for source_idx, source in enumerate(direct_sources):
-				scene_source_index = int(self._source_index_map[id(source)])
-				source_progress_start = direct_progress_fraction[0]
-				source_progress_end = direct_progress_fraction[1]
-				if has_direct:
-					source_progress_start = direct_progress_fraction[0] + (
-						(direct_progress_fraction[1] - direct_progress_fraction[0]) * (float(source_idx) / float(len(direct_sources)))
-					)
-					source_progress_end = direct_progress_fraction[0] + (
-						(direct_progress_fraction[1] - direct_progress_fraction[0]) * (float(source_idx + 1) / float(len(direct_sources)))
-					)
-				_t_src_start = perf_counter()
-				source_physics_model = source.resolve_physics_model(physics_model)
-				direct_integral = source.ray_integral_world(
-					ray_origins=ray_origins[hit_indices],
-					ray_directions=ray_directions[hit_indices],
-					t_starts=t_starts[hit_indices],
-					t_ends=t_ends[hit_indices],
-					physics_model=source_physics_model,
-					step_mm=step_mm,
-					progress_callback=progress_callback,
-					progress_fraction=(source_progress_start, source_progress_end),
-					geometry=geometry,
-					reference_transform=reference_transform,
-					hit_ray_indices=hit_indices,
-					detector_shape_hw=(height, width),
-				)
-				source_integrals, source_work_count = direct_integral
-				source_integrals = np.asarray(source_integrals, dtype=np.float32)
-				projection_flat[hit_indices] += source_integrals
-				per_source_projection_flat[scene_source_index][hit_indices] += source_integrals
-				total_sample_count += int(source_work_count)
-				_t_src_elapsed = float(perf_counter() - _t_src_start)
-				_src_stat: dict = {
-					"label": getattr(
-						getattr(source, "mesh", None) or getattr(source, "volumetric", None),
-						"label", type(source).__name__,
-					),
-					"source_type": type(source).__name__,
-					"elapsed_s": _t_src_elapsed,
-					"work_count": int(source_work_count),
-				}
-				if isinstance(source, MeshXRaySource):
-					_src_stat["backend"] = source.backend
-					_src_stat["mode"] = source.mode
-					_src_stat["triangle_count"] = int(source._triangles_world.shape[0])
-					if hasattr(source, "_last_bvh_build_s"):
-						_src_stat["bvh_build_s"] = float(source._last_bvh_build_s)
-					if hasattr(source, "_last_stack_timing"):
-						_src_stat["stack_build_s"]         = float(source._last_stack_timing.get("total_s", 0.0))
-						_src_stat["stack_uv_projection_s"] = float(source._last_stack_timing.get("uv_projection_s", 0.0))
-						_src_stat["stack_rasterize_s"]     = float(source._last_stack_timing.get("rasterize_s", 0.0))
-						_src_stat["stack_csr_s"]           = float(source._last_stack_timing.get("csr_s", 0.0))
-					if hasattr(source, "_last_integral_timing"):
-						_src_stat["integration_s"] = float(source._last_integral_timing.get("integration_s", 0.0))
-				_per_source_stats.append(_src_stat)
-			_phase_timings["direct_sources_total"] = float(perf_counter() - _t_direct_start)
-			_t_marching_start = perf_counter()
-			if marched_sources:
-				t_start_global = float(np.min(t_starts[hit_mask]))
-				t_global_max = float(np.max(t_ends[hit_mask]))
-				t_values = np.arange(t_start_global, t_global_max + step_mm * 0.5, step_mm, dtype=np.float64)
-				n_steps = len(t_values)
-				_last_progress_clock = perf_counter()
-				for i, t_k in enumerate(t_values):
-					if progress_callback is not None and perf_counter() - _last_progress_clock >= 0.15:
-						_last_progress_clock = perf_counter()
-						progress_callback(
-							marched_progress_fraction[0]
-							+ (marched_progress_fraction[1] - marched_progress_fraction[0]) * (i / max(n_steps, 1))
-						)
-					t_k_f = float(t_k)
-					active = hit_mask & (t_k_f >= t_starts) & (t_k_f <= t_ends)
-					if not np.any(active):
-						continue
-					active_idx = np.where(active)[0]
-					points_world = ray_origins[active_idx] + t_k_f * ray_directions[active_idx]
-					total_mu = np.zeros(len(active_idx), dtype=np.float32)
-					for source in marched_sources:
-						scene_source_index = int(self._source_index_map[id(source)])
-						source_physics_model = source.resolve_physics_model(physics_model)
-						source_mu = source.sample_attenuation_world(points_world, source_physics_model)
-						source_increment = np.asarray(source_mu, dtype=np.float32) * step_mm
-						total_mu += np.asarray(source_mu, dtype=np.float32)
-						per_source_projection_flat[scene_source_index][active_idx] += source_increment
-					projection_flat[active_idx] += total_mu * step_mm
-					total_sample_count += len(active_idx)
-
-			_phase_timings["marching_total"] = float(perf_counter() - _t_marching_start)
-			for _vsrc in marched_sources:
-				_vol_label = getattr(getattr(_vsrc, "volumetric", None), "label", None) or type(_vsrc).__name__
-				_vsrc_stat: dict = {
-					"label": _vol_label,
-					"source_type": type(_vsrc).__name__,
-					"elapsed_s": _phase_timings["marching_total"] / max(len(marched_sources), 1),
-					"work_count": int(total_sample_count),
-				}
-				if isinstance(_vsrc, VolumetricXRaySource):
-					_vsrc_stat["volume_shape"] = tuple(int(x) for x in _vsrc._volume.shape)
-					_vsrc_stat["interpolation"] = _vsrc.interpolation
-				_per_source_stats.append(_vsrc_stat)
-
-			if progress_callback is not None:
-				progress_callback(1.0)
+		transport_result = self.transport_model.integrate(
+			geometry=geometry,
+			physics_model=physics_model,
+			reference_transform=reference_transform,
+			ray_origins=ray_origins,
+			ray_directions=ray_directions,
+			t_starts=t_starts,
+			t_ends=t_ends,
+			hit_mask=hit_mask,
+			hit_indices=np.where(hit_mask)[0],
+			detector_shape_hw=(height, width),
+			step_mm=step_mm,
+			progress_callback=progress_callback,
+		)
+		projection_flat = transport_result.total_primary_integral
+		per_source_projection_flat = transport_result.per_source_primary_integrals
+		total_sample_count = transport_result.total_work_count
+		traced_pixels = transport_result.traced_pixels
+		_phase_timings.update(transport_result.phase_timings)
+		_per_source_stats = transport_result.per_source_stats
 
 		_t_physics_start = perf_counter()
 		projection = physics_model.integral_to_image(
@@ -1188,6 +1104,8 @@ class XRayProjector:
 			projection_mode="cone" if geometry.is_cone_beam() else "parallel",
 			exposure_mask=exposure_mask.reshape(-1),
 		).reshape(height, width)
+		if str(physics_model.output_mode).lower() == "intensity":
+			projection = self.detector.record(projection)
 		_phase_timings["physics_conversion"] = float(perf_counter() - _t_physics_start)
 		line_integral_image = projection_flat.reshape(height, width).astype(np.float32, copy=True)
 		source_projections = []
