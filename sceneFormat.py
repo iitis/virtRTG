@@ -17,7 +17,13 @@ from dpVision.annotationPoint import AnnotationPoint
 from dpVision.volumetric import SliceMetadata
 from dpVision.parser import Parser
 
+from .detectorImage import DetectorImage
 from .virtualXRay import VirtualXRay
+from .xray.xrayAnnotationOverlay import (
+	overlay_projection_set_from_payload,
+	overlay_projection_set_to_payload,
+)
+from .xray.xrayProjection import XRayPhysicsModel
 from .xray.xraySource import (
 	XRayMaterialResponseConfig,
 	ensure_xray_source_config,
@@ -27,9 +33,8 @@ from .xray.xraySource import (
 
 
 SCENE_FORMAT_NAME = "virtRTG-scene"
-SCENE_FORMAT_VERSION = 1
+SCENE_FORMAT_VERSION = 2
 ATMDL_VIRTUAL_XRAY_TOKENS = ("virtualXRay", "virtual_xray", "vxray")
-
 _ATMDL_INTEGRATION_REGISTERED = False
 
 
@@ -64,6 +69,35 @@ def _decode_payload64(payload64):
 	"""Decode one URL-safe base64 JSON payload from ATMDL."""
 	raw = base64.urlsafe_b64decode(str(payload64).encode("ascii"))
 	return json.loads(raw.decode("utf-8"))
+
+
+def _array_payload(array):
+	"""Return one JSON-ready descriptor for a float32 detector array."""
+	array = np.asarray(array, dtype=np.float32)
+	if array.ndim != 2:
+		raise ValueError("Projection cache arrays must be 2D.")
+	return {
+		"dtype": "float32",
+		"shape": [int(array.shape[0]), int(array.shape[1])],
+		"data_b64": base64.b64encode(np.ascontiguousarray(array).tobytes()).decode("ascii"),
+	}
+
+
+def _array_from_payload(payload):
+	"""Decode one float32 detector array descriptor created by `_array_payload`."""
+	if payload is None:
+		return None
+	shape = [int(v) for v in payload.get("shape", [])]
+	if len(shape) != 2:
+		raise ValueError("Projection cache payload is missing a valid 2D shape.")
+	if str(payload.get("dtype", "float32")).lower() != "float32":
+		raise ValueError("Projection cache payload currently supports only float32 arrays.")
+	raw = base64.b64decode(str(payload.get("data_b64", "")).encode("ascii"))
+	array = np.frombuffer(raw, dtype=np.float32)
+	expected_size = int(shape[0]) * int(shape[1])
+	if array.size != expected_size:
+		raise ValueError("Projection cache payload size does not match its declared shape.")
+	return array.reshape(shape).astype(np.float32, copy=False)
 
 
 def _atmdl_bool_text(value):
@@ -289,11 +323,42 @@ def _annotation_payload(obj):
 	return None
 
 
+def _detector_image_payload(detector_image):
+	"""Return one JSON-ready payload for one `DetectorImage` scene object."""
+	return {
+		"schema": "virtRTG-detector-image",
+		"version": 1,
+		"source_stage": str(getattr(detector_image, "source_stage", "raw")),
+		"source_virtual_xray_label": str(getattr(detector_image, "source_virtual_xray_label", "")),
+		"raw_array": None if getattr(detector_image, "raw_array", None) is None else _array_payload(detector_image.raw_array),
+		"presentation": {
+			"mode": str(getattr(detector_image, "presentation_mode", "digital")),
+			"invert": bool(getattr(detector_image, "presentation_invert", False)),
+			"gamma": float(getattr(detector_image, "presentation_gamma", 1.0)),
+			"contrast": float(getattr(detector_image, "presentation_contrast", 1.0)),
+			"robust_percentile": float(getattr(detector_image, "presentation_robust_percentile", 99.5)),
+			"window_center": getattr(detector_image, "presentation_window_center", None),
+			"window_width": getattr(detector_image, "presentation_window_width", None),
+			"overlay_annotations": bool(getattr(detector_image, "presentation_overlay_annotations", False)),
+			"overlay_labels": bool(getattr(detector_image, "presentation_overlay_labels", False)),
+			"overlay_cross_size_px": int(getattr(detector_image, "presentation_overlay_cross_size_px", 6)),
+			"display_only_window_range": bool(getattr(detector_image, "display_only_window_range", False)),
+			"transfer_points_pct": [
+				[float(x_value), float(y_value)]
+				for x_value, y_value in getattr(detector_image, "transfer_points_pct", [(0.0, 0.0), (100.0, 100.0)])
+			],
+		},
+		"projected_annotations": overlay_projection_set_to_payload(
+			getattr(detector_image, "overlay_projection_set", None)
+		),
+	}
+
+
 def _virtual_xray_payload(virtual_xray):
 	"""Return one JSON-ready payload for the VirtualXRay root node."""
 	return {
 		"schema": "virtRTG-virtual-xray",
-		"version": 1,
+		"version": 2,
 		"geometry": {
 			"projection_mode": str(virtual_xray.projection_mode),
 			"detector_center_ref": list(np.asarray(virtual_xray.detector_center_ref, dtype=np.float64).reshape(3)),
@@ -338,23 +403,16 @@ def _virtual_xray_payload(virtual_xray):
 			"material_response_mode": str(virtual_xray.physics_material_response_mode),
 			"bone_threshold_hu": virtual_xray.physics_bone_threshold_hu,
 			"bone_threshold_softness": float(virtual_xray.physics_bone_threshold_softness),
+			"material_response_curve_points": [
+				[float(x_value), float(y_value)]
+				for x_value, y_value in virtual_xray.physics_material_response_curve_points
+			],
 			"material_window_center": virtual_xray.physics_material_window_center,
 			"material_window_width": virtual_xray.physics_material_window_width,
 			"material_window_mode": str(virtual_xray.physics_material_window_mode),
 			"material_window_softness": float(virtual_xray.physics_material_window_softness),
 		},
-		"presentation": {
-			"mode": str(virtual_xray.presentation_mode),
-			"invert": bool(virtual_xray.presentation_invert),
-			"gamma": float(virtual_xray.presentation_gamma),
-			"contrast": float(virtual_xray.presentation_contrast),
-			"robust_percentile": float(virtual_xray.presentation_robust_percentile),
-			"window_center": virtual_xray.presentation_window_center,
-			"window_width": virtual_xray.presentation_window_width,
-			"overlay_annotations": bool(getattr(virtual_xray, "presentation_overlay_annotations", False)),
-			"overlay_labels": bool(getattr(virtual_xray, "presentation_overlay_labels", False)),
-			"overlay_cross_size_px": int(getattr(virtual_xray, "presentation_overlay_cross_size_px", 6)),
-		},
+		"detector_image_defaults": virtual_xray.get_detector_image_defaults(),
 	}
 
 
@@ -362,6 +420,8 @@ def _iter_export_nodes(virtual_xray, node=None):
 	"""Yield exportable descendants while treating nested VirtualXRay nodes as separate scenes."""
 	node = virtual_xray if node is None else node
 	for child in node.children():
+		if isinstance(child, DetectorImage):
+			continue
 		yield child
 		if child.__class__.__name__ == "VirtualXRay":
 			continue
@@ -371,6 +431,8 @@ def _iter_export_nodes(virtual_xray, node=None):
 def _iter_export_child_objects(virtual_xray):
 	"""Yield standard descendants of one VirtualXRay, skipping nested sub-scenes."""
 	for child in virtual_xray.children():
+		if isinstance(child, DetectorImage):
+			continue
 		yield child
 		if isinstance(child, VirtualXRay):
 			continue
@@ -423,7 +485,7 @@ def _virtual_xray_atmdl_payload(virtual_xray):
 		)
 	return {
 		"schema": "virtRTG-atmdl-virtual-xray",
-		"version": 1,
+		"version": 2,
 		"virtual_xray": _virtual_xray_payload(virtual_xray),
 		"source_nodes": source_nodes,
 	}
@@ -483,6 +545,10 @@ def build_virtual_xray_scene_xml(virtual_xray):
 			payload_elem = ET.SubElement(elem, "virtRTG")
 			payload_elem.set("encoding", "json")
 			payload_elem.text = _json_text(_virtual_xray_payload(virtual_xray))
+		elif isinstance(obj, DetectorImage):
+			payload_elem = ET.SubElement(elem, "detectorImage")
+			payload_elem.set("encoding", "json")
+			payload_elem.text = _json_text(_detector_image_payload(obj))
 		elif isinstance(obj, (Volumetric, Mesh)):
 			payload_elem = ET.SubElement(elem, "virtRTGSource")
 			payload_elem.set("encoding", "json")
@@ -569,22 +635,39 @@ def _apply_virtual_xray_payload(virtual_xray, payload):
 	virtual_xray.physics_material_response_mode = str(physics.get("material_response_mode", virtual_xray.physics_material_response_mode))
 	virtual_xray.physics_bone_threshold_hu = physics.get("bone_threshold_hu", virtual_xray.physics_bone_threshold_hu)
 	virtual_xray.physics_bone_threshold_softness = float(physics.get("bone_threshold_softness", virtual_xray.physics_bone_threshold_softness))
+	virtual_xray.physics_material_response_curve_points = XRayPhysicsModel.sanitize_material_response_curve_points(
+		physics.get("material_response_curve_points", virtual_xray.physics_material_response_curve_points)
+	)
 	virtual_xray.physics_material_window_center = physics.get("material_window_center", virtual_xray.physics_material_window_center)
 	virtual_xray.physics_material_window_width = physics.get("material_window_width", virtual_xray.physics_material_window_width)
 	virtual_xray.physics_material_window_mode = str(physics.get("material_window_mode", virtual_xray.physics_material_window_mode))
 	virtual_xray.physics_material_window_softness = float(physics.get("material_window_softness", virtual_xray.physics_material_window_softness))
 
+	virtual_xray.set_detector_image_defaults(
+		payload.get("detector_image_defaults", virtual_xray.get_detector_image_defaults())
+	)
+
+
+def _apply_detector_image_payload(detector_image, payload):
+	"""Apply one serialized detector-image payload to an existing object."""
+	detector_image.source_stage = str(payload.get("source_stage", getattr(detector_image, "source_stage", "raw")))
+	detector_image.source_virtual_xray_label = str(
+		payload.get("source_virtual_xray_label", getattr(detector_image, "source_virtual_xray_label", ""))
+	)
+	raw_array = _array_from_payload(payload.get("raw_array", None))
+	if raw_array is not None:
+		detector_image.setArray(raw_array, source_stage=detector_image.source_stage, auto_window=False)
 	presentation = payload.get("presentation", {})
-	virtual_xray.presentation_mode = str(presentation.get("mode", virtual_xray.presentation_mode))
-	virtual_xray.presentation_invert = bool(presentation.get("invert", virtual_xray.presentation_invert))
-	virtual_xray.presentation_gamma = float(presentation.get("gamma", virtual_xray.presentation_gamma))
-	virtual_xray.presentation_contrast = float(presentation.get("contrast", virtual_xray.presentation_contrast))
-	virtual_xray.presentation_robust_percentile = float(presentation.get("robust_percentile", virtual_xray.presentation_robust_percentile))
-	virtual_xray.presentation_window_center = presentation.get("window_center", virtual_xray.presentation_window_center)
-	virtual_xray.presentation_window_width = presentation.get("window_width", virtual_xray.presentation_window_width)
-	virtual_xray.presentation_overlay_annotations = bool(presentation.get("overlay_annotations", getattr(virtual_xray, "presentation_overlay_annotations", False)))
-	virtual_xray.presentation_overlay_labels = bool(presentation.get("overlay_labels", getattr(virtual_xray, "presentation_overlay_labels", False)))
-	virtual_xray.presentation_overlay_cross_size_px = int(presentation.get("overlay_cross_size_px", getattr(virtual_xray, "presentation_overlay_cross_size_px", 6)))
+	detector_image.apply_presentation_defaults(presentation)
+	detector_image.display_only_window_range = bool(
+		presentation.get("display_only_window_range", detector_image.display_only_window_range)
+	)
+	detector_image.set_transfer_points_pct(
+		presentation.get("transfer_points_pct", detector_image.transfer_points_pct)
+	)
+	detector_image.overlay_projection_set = overlay_projection_set_from_payload(
+		payload.get("projected_annotations", None)
+	)
 
 
 def _apply_source_payload(obj, payload):
@@ -661,23 +744,27 @@ def _write_virtual_xray_text_sections(writer_cls, stream, virtual_xray, indent):
 	stream.write(f'{ind2}materialResponseMode "{virtual_xray.physics_material_response_mode}"\n')
 	stream.write(f"{ind2}boneThresholdHU {_atmdl_optional_scalar_text(virtual_xray.physics_bone_threshold_hu)}\n")
 	stream.write(f"{ind2}boneThresholdSoftness {float(virtual_xray.physics_bone_threshold_softness):.16g}\n")
+	stream.write(
+		f'{ind2}materialResponseCurveJSON "{json.dumps([[float(x_value), float(y_value)] for x_value, y_value in virtual_xray.physics_material_response_curve_points], ensure_ascii=True).replace(chr(34), chr(92) + chr(34))}"\n'
+	)
 	stream.write(f"{ind2}materialWindowCenter {_atmdl_optional_scalar_text(virtual_xray.physics_material_window_center)}\n")
 	stream.write(f"{ind2}materialWindowWidth {_atmdl_optional_scalar_text(virtual_xray.physics_material_window_width)}\n")
 	stream.write(f'{ind2}materialWindowMode "{virtual_xray.physics_material_window_mode}"\n')
 	stream.write(f"{ind2}materialWindowSoftness {float(virtual_xray.physics_material_window_softness):.16g}\n")
 	stream.write(f"{ind1}}}\n")
 
-	stream.write(f"{ind1}presentation {{\n")
-	stream.write(f'{ind2}mode "{virtual_xray.presentation_mode}"\n')
-	stream.write(f"{ind2}invert {_atmdl_bool_text(virtual_xray.presentation_invert)}\n")
-	stream.write(f"{ind2}gamma {float(virtual_xray.presentation_gamma):.16g}\n")
-	stream.write(f"{ind2}contrast {float(virtual_xray.presentation_contrast):.16g}\n")
-	stream.write(f"{ind2}robustPercentile {float(virtual_xray.presentation_robust_percentile):.16g}\n")
-	stream.write(f"{ind2}windowCenter {_atmdl_optional_scalar_text(virtual_xray.presentation_window_center)}\n")
-	stream.write(f"{ind2}windowWidth {_atmdl_optional_scalar_text(virtual_xray.presentation_window_width)}\n")
-	stream.write(f"{ind2}overlayAnnotations {_atmdl_bool_text(getattr(virtual_xray, 'presentation_overlay_annotations', False))}\n")
-	stream.write(f"{ind2}overlayLabels {_atmdl_bool_text(getattr(virtual_xray, 'presentation_overlay_labels', False))}\n")
-	stream.write(f"{ind2}overlayCrossSizePx {int(getattr(virtual_xray, 'presentation_overlay_cross_size_px', 6))}\n")
+	defaults = virtual_xray.get_detector_image_defaults()
+	stream.write(f"{ind1}detectorImageDefaults {{\n")
+	stream.write(f'{ind2}mode "{defaults["mode"]}"\n')
+	stream.write(f"{ind2}invert {_atmdl_bool_text(defaults['invert'])}\n")
+	stream.write(f"{ind2}gamma {float(defaults['gamma']):.16g}\n")
+	stream.write(f"{ind2}contrast {float(defaults['contrast']):.16g}\n")
+	stream.write(f"{ind2}robustPercentile {float(defaults['robust_percentile']):.16g}\n")
+	stream.write(f"{ind2}windowCenter {_atmdl_optional_scalar_text(defaults['window_center'])}\n")
+	stream.write(f"{ind2}windowWidth {_atmdl_optional_scalar_text(defaults['window_width'])}\n")
+	stream.write(f"{ind2}overlayAnnotations {_atmdl_bool_text(defaults['overlay_annotations'])}\n")
+	stream.write(f"{ind2}overlayLabels {_atmdl_bool_text(defaults['overlay_labels'])}\n")
+	stream.write(f"{ind2}overlayCrossSizePx {int(defaults['overlay_cross_size_px'])}\n")
 	stream.write(f"{ind1}}}\n")
 
 
@@ -774,7 +861,7 @@ def _parse_section_mapping(parser, stream):
 		"stepMM", "qualityProfile", "projectionMode", "depthWindowMode",
 		"interpolation", "preprocessMode", "meshSourceMode", "outputMode",
 		"sourceDistanceFalloffMode", "materialResponseMode", "materialWindowMode",
-		"mode", "sourceType", "interpolationOverride", "volumeBackend",
+		"materialResponseCurveJSON", "mode", "sourceType", "interpolationOverride", "volumeBackend",
 		"meshBackend", "meshMode", "windowMode",
 	}
 	bool_keys = {
@@ -897,25 +984,34 @@ def _apply_virtual_xray_text_sections(virtual_xray, sections):
 			virtual_xray.physics_material_response_mode = str(physics["materialResponseMode"])
 		virtual_xray.physics_bone_threshold_hu = _atmdl_read_optional_float(physics.get("boneThresholdHU"), virtual_xray.physics_bone_threshold_hu)
 		virtual_xray.physics_bone_threshold_softness = float(physics.get("boneThresholdSoftness", virtual_xray.physics_bone_threshold_softness))
+		curve_json = physics.get("materialResponseCurveJSON")
+		if curve_json is not None:
+			try:
+				virtual_xray.physics_material_response_curve_points = XRayPhysicsModel.sanitize_material_response_curve_points(
+					json.loads(str(curve_json))
+				)
+			except Exception:
+				pass
 		virtual_xray.physics_material_window_center = _atmdl_read_optional_float(physics.get("materialWindowCenter"), virtual_xray.physics_material_window_center)
 		virtual_xray.physics_material_window_width = _atmdl_read_optional_float(physics.get("materialWindowWidth"), virtual_xray.physics_material_window_width)
 		if physics.get("materialWindowMode") is not None:
 			virtual_xray.physics_material_window_mode = str(physics["materialWindowMode"])
 		virtual_xray.physics_material_window_softness = float(physics.get("materialWindowSoftness", virtual_xray.physics_material_window_softness))
 
-	presentation = sections.get("presentation", {})
-	if presentation:
-		if presentation.get("mode") is not None:
-			virtual_xray.presentation_mode = str(presentation["mode"])
-		virtual_xray.presentation_invert = _atmdl_read_bool(presentation.get("invert"), virtual_xray.presentation_invert)
-		virtual_xray.presentation_gamma = float(presentation.get("gamma", virtual_xray.presentation_gamma))
-		virtual_xray.presentation_contrast = float(presentation.get("contrast", virtual_xray.presentation_contrast))
-		virtual_xray.presentation_robust_percentile = float(presentation.get("robustPercentile", virtual_xray.presentation_robust_percentile))
-		virtual_xray.presentation_window_center = _atmdl_read_optional_float(presentation.get("windowCenter"), virtual_xray.presentation_window_center)
-		virtual_xray.presentation_window_width = _atmdl_read_optional_float(presentation.get("windowWidth"), virtual_xray.presentation_window_width)
-		virtual_xray.presentation_overlay_annotations = _atmdl_read_bool(presentation.get("overlayAnnotations"), getattr(virtual_xray, "presentation_overlay_annotations", False))
-		virtual_xray.presentation_overlay_labels = _atmdl_read_bool(presentation.get("overlayLabels"), getattr(virtual_xray, "presentation_overlay_labels", False))
-		virtual_xray.presentation_overlay_cross_size_px = int(float(presentation.get("overlayCrossSizePx", getattr(virtual_xray, "presentation_overlay_cross_size_px", 6))))
+	detector_image_defaults = sections.get("detectorImageDefaults", {})
+	if detector_image_defaults:
+		virtual_xray.set_detector_image_defaults({
+			"mode": detector_image_defaults.get("mode", virtual_xray.get_detector_image_defaults().get("mode")),
+			"invert": _atmdl_read_bool(detector_image_defaults.get("invert"), False),
+			"gamma": float(detector_image_defaults.get("gamma", virtual_xray.get_detector_image_defaults().get("gamma", 0.7))),
+			"contrast": float(detector_image_defaults.get("contrast", virtual_xray.get_detector_image_defaults().get("contrast", 1.2))),
+			"robust_percentile": float(detector_image_defaults.get("robustPercentile", virtual_xray.get_detector_image_defaults().get("robust_percentile", 99.5))),
+			"window_center": _atmdl_read_optional_float(detector_image_defaults.get("windowCenter"), None),
+			"window_width": _atmdl_read_optional_float(detector_image_defaults.get("windowWidth"), None),
+			"overlay_annotations": _atmdl_read_bool(detector_image_defaults.get("overlayAnnotations"), False),
+			"overlay_labels": _atmdl_read_bool(detector_image_defaults.get("overlayLabels"), False),
+			"overlay_cross_size_px": int(float(detector_image_defaults.get("overlayCrossSizePx", virtual_xray.get_detector_image_defaults().get("overlay_cross_size_px", 6)))),
+		})
 
 	for source_section in sections.get("sourceNodes", []):
 		path_text = source_section.get("childIndexPath", None)
@@ -975,6 +1071,8 @@ def _instantiate_node_from_elem(elem, virtual_xray_root):
 		return _instantiate_source_from_payload(_node_payload_json(elem, "virtRTGSource") or {})
 	if class_name == "Mesh":
 		return _instantiate_source_from_payload(_node_payload_json(elem, "virtRTGSource") or {})
+	if class_name == "DetectorImage":
+		return DetectorImage()
 	if class_name == "AnnotationPoint":
 		payload = _node_payload_json(elem, "payload") or {}
 		obj = AnnotationPoint(point=payload.get("point", [0.0, 0.0, 0.0]), vector=payload.get("vector", None))
@@ -1025,6 +1123,9 @@ def load_virtual_xray_scene(path, target_virtual_xray=None):
 		source_payload = _node_payload_json(elem, "virtRTGSource")
 		if source_payload is not None and isinstance(obj, (Volumetric, Mesh)):
 			_apply_source_payload(obj, source_payload)
+		detector_payload = _node_payload_json(elem, "detectorImage")
+		if detector_payload is not None and isinstance(obj, DetectorImage):
+			_apply_detector_image_payload(obj, detector_payload)
 	return virtual_xray
 
 
@@ -1043,6 +1144,11 @@ def _write_virtual_xray_atmdl(writer_cls, stream, obj, indent, context):
 		_write_source_node_sections(writer_cls, stream, obj, indent + 1)
 	writer_cls._write_children(stream, obj, indent + 1, context)
 	stream.write(f"{ind}}}\n")
+	return True
+
+
+def _write_detector_image_atmdl(writer_cls, stream, obj, indent, context):
+	"""Skip `DetectorImage` during ATMDL export until a dedicated file format exists."""
 	return True
 
 
@@ -1076,7 +1182,7 @@ def _parse_virtual_xray_atmdl(parser, stream, token):
 			tekst = parser.parseType_string(stream)
 			if tekst:
 				opis[slowo] = tekst
-		elif slowo in {"geometry", "sourceDefaults", "physics", "presentation"}:
+		elif slowo in {"geometry", "sourceDefaults", "physics", "detectorImageDefaults"}:
 			parsed = _parse_section_mapping(parser, stream)
 			if parsed is None:
 				return None
@@ -1118,6 +1224,10 @@ def register_atmdl_integration():
 		lambda obj: isinstance(obj, VirtualXRay),
 		_write_virtual_xray_atmdl,
 	)
+	WriterATMDL.register_writer(
+		lambda obj: isinstance(obj, DetectorImage),
+		_write_detector_image_atmdl,
+	)
 	ParserATMDL.register_object_reader(ATMDL_VIRTUAL_XRAY_TOKENS, _parse_virtual_xray_atmdl)
 	_ATMDL_INTEGRATION_REGISTERED = True
 
@@ -1130,5 +1240,6 @@ def unregister_atmdl_integration():
 	from dpVision.parsers.parserATMDL import ParserATMDL, WriterATMDL
 
 	WriterATMDL.unregister_writer(_write_virtual_xray_atmdl)
+	WriterATMDL.unregister_writer(_write_detector_image_atmdl)
 	ParserATMDL.unregister_object_reader(_parse_virtual_xray_atmdl)
 	_ATMDL_INTEGRATION_REGISTERED = False

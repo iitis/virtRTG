@@ -3,15 +3,17 @@
 
 from __future__ import annotations
 
+import os
 from time import perf_counter
 import logging
+
+from dpVision.gui.flowLayout import FlowLayout
 _log = logging.getLogger(__name__)
 
 import weakref
 
 import numpy as np
 from PyQt5.QtCore import Qt, QEventLoop, pyqtSlot
-from PyQt5.QtGui import QColor, QImage, QPainter, QPen
 from PyQt5.QtWidgets import (
 	QApplication,
 	QCheckBox,
@@ -29,70 +31,25 @@ from PyQt5.QtWidgets import (
 	QVBoxLayout,
 	QWidget,
 	QDoubleSpinBox,
+	QFileDialog,
 	QSizePolicy,
 )
 
-from dpVision import AP, Image, Mesh, Volumetric
+from dpVision import AP, Mesh, Volumetric
 from dpVision.gui.multiSpinBox import MultiSpinBox
 from dpVision.gui.propBaseObject import PropBaseObject
 from dpVision.gui.propWidget import PropWidget
 from ..virtualXRay import VirtualXRay
-from ..xray.xrayAnnotationOverlay import XRayOverlayCross, XRayOverlayPolyline
+from ..detectorImage import DetectorImage
+from .detectorImageViewer import DetectorImageViewerChild
+from .flowPanel import FlowGroupBox as _FlowGroupBox
+from .flowPanel import FlowPanelMixin
+from .transferCurveDialog import TransferCurveDialog
+from ..xray.xrayProjection import XRayPhysicsModel
 from ..xray.xraySource import get_xray_material_response_config, set_xray_material_response_config
-from ..xray.xraySource import normalize_projection_to_uint8, ensure_xray_source_config
+from ..xray.xraySource import ensure_xray_source_config
 
-class _CollapsibleGroup(QWidget):
-	"""Simple collapsible section: a toggle button + a hidden/shown body widget."""
-
-	def __init__(self, title, collapsed=True, parent=None):
-		"""Create one collapsible group with a body that participates in relayout."""
-		super().__init__(parent)
-		self.setSizePolicy(QSizePolicy.Maximum, QSizePolicy.Preferred)
-		outer = QVBoxLayout(self)
-		outer.setContentsMargins(0, 2, 0, 2)
-		outer.setSpacing(0)
-		outer.setAlignment(Qt.AlignTop | Qt.AlignLeft)
-
-		self._title = title
-		self._btn = QPushButton()
-		self._btn.setCheckable(True)
-		self._btn.setChecked(not collapsed)
-		self._btn.setFlat(True)
-		self._btn.setSizePolicy(QSizePolicy.Maximum, QSizePolicy.Fixed)
-		self._btn.setStyleSheet(
-			"QPushButton { text-align: left; padding: 3px 6px; font-weight: bold; }"
-		)
-		self._update_text(not collapsed)
-		self._btn.setMaximumWidth(self._btn.sizeHint().width())
-		outer.addWidget(self._btn)
-
-		self._body = QWidget()
-		self._body.setSizePolicy(QSizePolicy.Maximum, QSizePolicy.Preferred)
-		self._body.setVisible(not collapsed)
-		outer.addWidget(self._body)
-
-		self._btn.toggled.connect(self._on_toggle)
-
-	def _update_text(self, expanded):
-		self._btn.setText(("▼  " if expanded else "▶  ") + self._title)
-		self._btn.setMaximumWidth(self._btn.sizeHint().width())
-
-	def _on_toggle(self, checked):
-		"""Show or hide the body and notify parent layouts about the new size hint."""
-		self._update_text(checked)
-		self._body.setVisible(checked)
-		self.updateGeometry()
-		parent = self.parentWidget()
-		while parent is not None:
-			parent.updateGeometry()
-			parent = parent.parentWidget()
-
-	def body(self):
-		"""Return the inner widget to which a content layout should be assigned."""
-		return self._body
-
-
-class PropVirtualXRay(PropWidget):
+class PropVirtualXRay(FlowPanelMixin, PropWidget):
 	"""Edit basic source and detector parameters of one `VirtualXRay` scene node."""
 
 	def __init__(self, _obj: VirtualXRay, parent=None):
@@ -102,27 +59,16 @@ class PropVirtualXRay(PropWidget):
 		self._setup_ui()
 		self._connect_signals()
 
-	def _setup_ui(self):
-		"""Create the full property form for detector, source and sampling parameters."""
-		layout = QVBoxLayout(self)
-		layout.setContentsMargins(0, 0, 0, 0)
-		layout.setAlignment(Qt.AlignTop | Qt.AlignLeft)
-		self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
 
-		self.tabs = QTabWidget()
-		self.tabs.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
-		# layout.addWidget(self.tabs)
-
+	def _create_geom_tab(self): 
 		# ── Geometry tab: Scene + Detector + Source + Sampling + Advanced source ──
 		geomTab = QWidget()
 		geomLayout = QVBoxLayout(geomTab)
-		geomLayout.setAlignment(Qt.AlignTop | Qt.AlignLeft)
+		geomLayout.setAlignment(Qt.AlignTop)
 
-		sceneGroup = QGroupBox("Scene")
-		self._set_compact_group(sceneGroup)
-		scene_layout = QFormLayout(sceneGroup)
-		self._configure_form_layout(scene_layout)
+		sceneGroup, scene_layout = self._create_flow_group("Scene")
 		self.volumesLabel = QLabel("-")
+		self._set_compact_field(self.volumesLabel)
 		self.geometryPresetWidget = QWidget()
 		self._set_compact_field(self.geometryPresetWidget)
 		geometry_preset_layout = QHBoxLayout(self.geometryPresetWidget)
@@ -131,21 +77,22 @@ class PropVirtualXRay(PropWidget):
 		self.geometryPresetCombo = QComboBox()
 		self.geometryPresetCombo.addItems(VirtualXRay.geometry_preset_names())
 		self._set_compact_field(self.geometryPresetCombo)
-		self.applyGeometryPresetButton = QPushButton("Apply")
+		self.geometryPresetCombo.setMinimumContentsLength(8)
+		self.geometryPresetCombo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+		self.applyGeometryPresetButton = QPushButton("Use")
 		self.applyGeometryPresetButton.setSizePolicy(QSizePolicy.Maximum, QSizePolicy.Fixed)
+		self.applyGeometryPresetButton.setToolTip("Apply the selected geometry preset.")
 		geometry_preset_layout.addWidget(self.geometryPresetCombo)
 		geometry_preset_layout.addWidget(self.applyGeometryPresetButton)
 		self.modeCombo = QComboBox()
 		self.modeCombo.addItems(["cone", "parallel"])
 		self._set_compact_field(self.modeCombo)
-		scene_layout.addRow("Sources:", self.volumesLabel)
-		scene_layout.addRow("Preset:", self.geometryPresetWidget)
-		scene_layout.addRow("Mode:", self.modeCombo)
+		self._add_flow_control(scene_layout, "Objects", self.volumesLabel)
+		self._add_flow_control(scene_layout, "Preset", self.geometryPresetWidget)
+		self._add_flow_control(scene_layout, "Mode", self.modeCombo)
 		geomLayout.addWidget(sceneGroup)
 
-		detectorGroup = _CollapsibleGroup("Detector", collapsed=True)
-		detector_layout = QFormLayout(detectorGroup.body())
-		self._configure_form_layout(detector_layout)
+		detectorGroup, detector_layout = self._create_collapsible_flow_group("Detector", collapsed=True)
 		self.detectorCenterSpin = MultiSpinBox(3, labels=("X", "Y", "Z"))
 		self.detectorNormalSpin = MultiSpinBox(3, labels=("X", "Y", "Z"))
 		self.detectorUpSpin = MultiSpinBox(3, labels=("X", "Y", "Z"))
@@ -171,28 +118,23 @@ class PropVirtualXRay(PropWidget):
 		detector_shape_layout.addWidget(self.detectorHeightSpin)
 		detector_shape_layout.addWidget(QLabel("W"))
 		detector_shape_layout.addWidget(self.detectorWidthSpin)
-		detector_layout.addRow("Center [mm]:", self.detectorCenterSpin)
-		detector_layout.addRow("Normal:", self.detectorNormalSpin)
-		detector_layout.addRow("Up:", self.detectorUpSpin)
-		detector_layout.addRow("Pixel size [mm]:", self.detectorPixelSizeSpin)
-		detector_layout.addRow("Shape [px]:", self.detectorShapeWidget)
+		self._add_flow_control(detector_layout, "Center [mm]", self.detectorCenterSpin)
+		self._add_flow_control(detector_layout, "Normal", self.detectorNormalSpin)
+		self._add_flow_control(detector_layout, "Up", self.detectorUpSpin)
+		self._add_flow_control(detector_layout, "Pixel size [mm]", self.detectorPixelSizeSpin)
+		self._add_flow_control(detector_layout, "Shape [px]", self.detectorShapeWidget)
 		geomLayout.addWidget(detectorGroup)
 
-		sourceGroup = _CollapsibleGroup("Source", collapsed=True)
-		source_layout = QFormLayout(sourceGroup.body())
-		self._configure_form_layout(source_layout)
+		sourceGroup, source_layout = self._create_collapsible_flow_group("Source", collapsed=True)
 		self.sourcePositionSpin = MultiSpinBox(3, labels=("X", "Y", "Z"))
 		self.rayDirectionSpin = MultiSpinBox(3, labels=("X", "Y", "Z"))
 		self._set_compact_field(self.sourcePositionSpin)
 		self._set_compact_field(self.rayDirectionSpin)
-		source_layout.addRow("Position [mm]:", self.sourcePositionSpin)
-		source_layout.addRow("Direction:", self.rayDirectionSpin)
+		self._add_flow_control(source_layout, "Position [mm]", self.sourcePositionSpin)
+		self._add_flow_control(source_layout, "Direction", self.rayDirectionSpin)
 		geomLayout.addWidget(sourceGroup)
 
-		samplingGroup = QGroupBox("Sampling")
-		self._set_compact_group(samplingGroup)
-		sampling_layout = QFormLayout(samplingGroup)
-		self._configure_form_layout(sampling_layout)
+		samplingGroup, sampling_layout = self._create_flow_group("Sampling")
 		self.stepSpin = QDoubleSpinBox()
 		self.stepSpin.setRange(0.01, 50.0)
 		self.stepSpin.setDecimals(3)
@@ -201,13 +143,11 @@ class PropVirtualXRay(PropWidget):
 		self.qualityCombo = QComboBox()
 		self.qualityCombo.addItems(["draft", "normal", "high", "custom"])
 		self._set_compact_field(self.qualityCombo)
-		sampling_layout.addRow("Step [mm]:", self.stepSpin)
-		sampling_layout.addRow("Quality:", self.qualityCombo)
+		self._add_flow_control(sampling_layout, "Step [mm]", self.stepSpin)
+		self._add_flow_control(sampling_layout, "Quality", self.qualityCombo)
 		geomLayout.addWidget(samplingGroup)
 
-		depthWindowGroup = _CollapsibleGroup("Depth window", collapsed=True)
-		depth_window_layout = QFormLayout(depthWindowGroup.body())
-		self._configure_form_layout(depth_window_layout)
+		depthWindowGroup, depth_window_layout = self._create_collapsible_flow_group("Depth window", collapsed=True)
 		self.depthWindowModeCombo = QComboBox()
 		self.depthWindowModeCombo.addItems(["off", "ray", "planar_auto", "planar_custom"])
 		self._set_compact_field(self.depthWindowModeCombo)
@@ -229,20 +169,17 @@ class PropVirtualXRay(PropWidget):
 		self.depthAlignOriginButton.setSizePolicy(QSizePolicy.Maximum, QSizePolicy.Fixed)
 		depth_tools_layout.addWidget(self.depthAlignAxisButton)
 		depth_tools_layout.addWidget(self.depthAlignOriginButton)
-		depth_window_layout.addRow("Mode:", self.depthWindowModeCombo)
-		depth_window_layout.addRow("Range [mm]:", self.depthWindowRangeSpin)
-		depth_window_layout.addRow("Origin [mm]:", self.depthWindowOriginSpin)
-		depth_window_layout.addRow("Axis:", self.depthWindowAxisSpin)
-		depth_window_layout.addRow("", self.depthWindowToolsWidget)
+		self._add_flow_control(depth_window_layout, "Mode", self.depthWindowModeCombo)
+		self._add_flow_control(depth_window_layout, "Range [mm]", self.depthWindowRangeSpin)
+		self._add_flow_control(depth_window_layout, "Origin [mm]", self.depthWindowOriginSpin)
+		self._add_flow_control(depth_window_layout, "Axis", self.depthWindowAxisSpin)
+		self._add_flow_control(depth_window_layout, "Tools", self.depthWindowToolsWidget)
 		geomLayout.addWidget(depthWindowGroup)
 
 		self.geometryAdvancedCheck = QCheckBox("Show advanced")
 		geomLayout.addWidget(self.geometryAdvancedCheck)
 
-		self.advancedSourceGroup = QGroupBox("Advanced")
-		self._set_compact_group(self.advancedSourceGroup)
-		advanced_source_layout = QFormLayout(self.advancedSourceGroup)
-		self._configure_form_layout(advanced_source_layout)
+		self.advancedSourceGroup, advanced_source_layout = self._create_flow_group("Advanced")
 		self.sourceInterpolationCombo = QComboBox()
 		self.sourceInterpolationCombo.addItems(["nearest", "linear", "cubic"])
 		self._set_compact_field(self.sourceInterpolationCombo)
@@ -275,244 +212,263 @@ class PropVirtualXRay(PropWidget):
 		self.sourceFillValueSpin.setDecimals(3)
 		self.sourceFillValueSpin.setSingleStep(1.0)
 		self._set_compact_field(self.sourceFillValueSpin)
-		advanced_source_layout.addRow("Interpolation:", self.sourceInterpolationCombo)
-		advanced_source_layout.addRow("Preprocess:", self.sourcePreprocessModeCombo)
-		advanced_source_layout.addRow("Input low [%]:", self.sourcePreprocessLowPercentileSpin)
-		advanced_source_layout.addRow("Input high [%]:", self.sourcePreprocessHighPercentileSpin)
-		advanced_source_layout.addRow("Output low:", self.sourcePreprocessOutputLowSpin)
-		advanced_source_layout.addRow("Output high:", self.sourcePreprocessOutputHighSpin)
-		advanced_source_layout.addRow("", self.sourceUseFillValueCheck)
-		advanced_source_layout.addRow("Fill value:", self.sourceFillValueSpin)
+		self._add_flow_control(advanced_source_layout, "Interpolation", self.sourceInterpolationCombo)
+		self._add_flow_control(advanced_source_layout, "Preprocess", self.sourcePreprocessModeCombo)
+		self._add_flow_control(advanced_source_layout, "Input low [%]", self.sourcePreprocessLowPercentileSpin)
+		self._add_flow_control(advanced_source_layout, "Input high [%]", self.sourcePreprocessHighPercentileSpin)
+		self._add_flow_control(advanced_source_layout, "Output low", self.sourcePreprocessOutputLowSpin)
+		self._add_flow_control(advanced_source_layout, "Output high", self.sourcePreprocessOutputHighSpin)
+		self._add_flow_control(advanced_source_layout, "", self.sourceUseFillValueCheck)
+		self._add_flow_control(advanced_source_layout, "Fill value", self.sourceFillValueSpin)
 		self.advancedSourceGroup.setVisible(False)
 		geomLayout.addWidget(self.advancedSourceGroup)
 
 		geomLayout.addStretch(1)
-		self.tabs.addTab(geomTab, "Geometry")
+		return geomTab
+	
+	def _create_phys_tab(self):
 
+		def _create_physicsGroup(self):
+			physicsGroup, physics_layout = self._create_flow_group("Material filter")
+			self.physicsMaterialWindowCenterSpin = QDoubleSpinBox()
+			self.physicsMaterialWindowCenterSpin.setRange(-1e6, 1e6)
+			self.physicsMaterialWindowCenterSpin.setDecimals(3)
+			self.physicsMaterialWindowCenterSpin.setSingleStep(1.0)
+			self._set_compact_field(self.physicsMaterialWindowCenterSpin)
+			self.physicsMaterialResponseModeCombo = QComboBox()
+			self.physicsMaterialResponseModeCombo.addItems(["linear", "piecewise_bone", "piecewise_soft_tissue", "bone_threshold", "custom"])
+			self._set_compact_field(self.physicsMaterialResponseModeCombo)
+			self.physicsBoneThresholdSpin = QDoubleSpinBox()
+			self.physicsBoneThresholdSpin.setRange(-1e6, 1e6)
+			self.physicsBoneThresholdSpin.setDecimals(3)
+			self.physicsBoneThresholdSpin.setSingleStep(1.0)
+			self._set_compact_field(self.physicsBoneThresholdSpin)
+			self.physicsBoneThresholdSoftnessSpin = QDoubleSpinBox()
+			self.physicsBoneThresholdSoftnessSpin.setRange(0.0, 1e6)
+			self.physicsBoneThresholdSoftnessSpin.setDecimals(3)
+			self.physicsBoneThresholdSoftnessSpin.setSingleStep(1.0)
+			self._set_compact_field(self.physicsBoneThresholdSoftnessSpin)
+			self.physicsMaterialWindowWidthSpin = QDoubleSpinBox()
+			self.physicsMaterialWindowWidthSpin.setRange(0.0, 1e6)
+			self.physicsMaterialWindowWidthSpin.setDecimals(3)
+			self.physicsMaterialWindowWidthSpin.setSingleStep(1.0)
+			self._set_compact_field(self.physicsMaterialWindowWidthSpin)
+			self.physicsMaterialWindowModeCombo = QComboBox()
+			self.physicsMaterialWindowModeCombo.addItems(["hard", "linear", "sigmoid"])
+			self._set_compact_field(self.physicsMaterialWindowModeCombo)
+			self.physicsMaterialWindowSoftnessSpin = QDoubleSpinBox()
+			self.physicsMaterialWindowSoftnessSpin.setRange(0.0, 1e6)
+			self.physicsMaterialWindowSoftnessSpin.setDecimals(3)
+			self.physicsMaterialWindowSoftnessSpin.setSingleStep(1.0)
+			self._set_compact_field(self.physicsMaterialWindowSoftnessSpin)
+			self.physicsAutoBoneButton = QPushButton("Auto bone threshold")
+			self.physicsEditCustomCurveButton = QPushButton("Edit custom curve")
+			self.physicsAutoBoneButton.setToolTip("Automatically set the bone threshold based on the current volumes and source energy.")
+			self.physicsAutoBoneButton.setSizePolicy(QSizePolicy.Maximum, QSizePolicy.Fixed)
+			self.physicsEditCustomCurveButton.setToolTip("Edit one custom HU-to-attenuation response curve.")
+			self.physicsEditCustomCurveButton.setSizePolicy(QSizePolicy.Maximum, QSizePolicy.Fixed)
+			self._add_flow_control(physics_layout, "Response", self.physicsMaterialResponseModeCombo)
+			self._add_flow_control(physics_layout, "Bone thresh.", self.physicsBoneThresholdSpin)
+			self._add_flow_control(physics_layout, "Bone softn.", self.physicsBoneThresholdSoftnessSpin)
+			self._add_flow_control(physics_layout, "", self.physicsEditCustomCurveButton)
+			self._add_flow_control(physics_layout, "Center [HU]", self.physicsMaterialWindowCenterSpin)
+			self._add_flow_control(physics_layout, "Width [HU]", self.physicsMaterialWindowWidthSpin)
+			self._add_flow_control(physics_layout, "Mode", self.physicsMaterialWindowModeCombo)
+			self._add_flow_control(physics_layout, "Softness [HU]", self.physicsMaterialWindowSoftnessSpin)
+			self._add_flow_control(physics_layout, "", self.physicsAutoBoneButton)
+			return physicsGroup
+	
+		def _create_advancedPhysicsGroup(self):
+			advancedPhysicsGroup = _FlowGroupBox("Advanced")
+			advancedPhysicsGroup.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
+			advanced_physics_layout = FlowLayout(advancedPhysicsGroup)
+			advanced_physics_layout.setContentsMargins(6, 6, 6, 6)
+			advanced_physics_layout.setSpacing(4)
+			advanced_physics_layout.setAlignment(Qt.AlignTop | Qt.AlignLeft)
+			self.physicsMuAirSpin = QDoubleSpinBox()
+			self.physicsMuAirSpin.setRange(-1e6, 1e6)
+			self.physicsMuAirSpin.setDecimals(6)
+			self.physicsMuAirSpin.setSingleStep(0.001)
+			self._set_compact_field(self.physicsMuAirSpin)
+			self.physicsMuWaterSpin = QDoubleSpinBox()
+			self.physicsMuWaterSpin.setRange(-1e6, 1e6)
+			self.physicsMuWaterSpin.setDecimals(6)
+			self.physicsMuWaterSpin.setSingleStep(0.001)
+			self._set_compact_field(self.physicsMuWaterSpin)
+			self.physicsHounsfieldAirSpin = QDoubleSpinBox()
+			self.physicsHounsfieldAirSpin.setRange(-1e6, 1e6)
+			self.physicsHounsfieldAirSpin.setDecimals(3)
+			self.physicsHounsfieldAirSpin.setSingleStep(1.0)
+			self._set_compact_field(self.physicsHounsfieldAirSpin)
+			self.physicsAttenuationScaleSpin = QDoubleSpinBox()
+			self.physicsAttenuationScaleSpin.setRange(0.0, 1e6)
+			self.physicsAttenuationScaleSpin.setDecimals(6)
+			self.physicsAttenuationScaleSpin.setSingleStep(0.01)
+			self._set_compact_field(self.physicsAttenuationScaleSpin)
+			self.physicsSourceEnergySpin = QDoubleSpinBox()
+			self.physicsSourceEnergySpin.setRange(1.0, 1000.0)
+			self.physicsSourceEnergySpin.setDecimals(3)
+			self.physicsSourceEnergySpin.setSingleStep(1.0)
+			self._set_compact_field(self.physicsSourceEnergySpin)
+			self.physicsReferenceEnergySpin = QDoubleSpinBox()
+			self.physicsReferenceEnergySpin.setRange(1.0, 1000.0)
+			self.physicsReferenceEnergySpin.setDecimals(3)
+			self.physicsReferenceEnergySpin.setSingleStep(1.0)
+			self._set_compact_field(self.physicsReferenceEnergySpin)
+			self.physicsEnergyExponentSpin = QDoubleSpinBox()
+			self.physicsEnergyExponentSpin.setRange(0.0, 10.0)
+			self.physicsEnergyExponentSpin.setDecimals(3)
+			self.physicsEnergyExponentSpin.setSingleStep(0.1)
+			self._set_compact_field(self.physicsEnergyExponentSpin)
+			self.physicsOutputModeCombo = QComboBox()
+			self.physicsOutputModeCombo.addItems(["integral", "intensity"])
+			self._set_compact_field(self.physicsOutputModeCombo)
+			self.physicsIntensityFloorSpin = QDoubleSpinBox()
+			self.physicsIntensityFloorSpin.setRange(0.0, 1e6)
+			self.physicsIntensityFloorSpin.setDecimals(6)
+			self.physicsIntensityFloorSpin.setSingleStep(0.001)
+			self._set_compact_field(self.physicsIntensityFloorSpin)
+			self.physicsDistanceFalloffModeCombo = QComboBox()
+			self.physicsDistanceFalloffModeCombo.addItems(["none", "inverse_square"])
+			self._set_compact_field(self.physicsDistanceFalloffModeCombo)
+			self.physicsDistanceReferenceSpin = QDoubleSpinBox()
+			self.physicsDistanceReferenceSpin.setRange(0.0, 1e6)
+			self.physicsDistanceReferenceSpin.setDecimals(3)
+			self.physicsDistanceReferenceSpin.setSingleStep(1.0)
+			self._set_compact_field(self.physicsDistanceReferenceSpin)
+			self.physicsDistancePowerSpin = QDoubleSpinBox()
+			self.physicsDistancePowerSpin.setRange(0.0, 10.0)
+			self.physicsDistancePowerSpin.setDecimals(3)
+			self.physicsDistancePowerSpin.setSingleStep(0.1)
+			self._set_compact_field(self.physicsDistancePowerSpin)
+			advanced_physics_layout.addWidget(self._vcontrol("mu_air", self.physicsMuAirSpin))
+			advanced_physics_layout.addWidget(self._vcontrol("mu_water", self.physicsMuWaterSpin))
+			advanced_physics_layout.addWidget(self._vcontrol("hounsfield_air", self.physicsHounsfieldAirSpin))
+			advanced_physics_layout.addWidget(self._vcontrol("attenuation_scale", self.physicsAttenuationScaleSpin))
+			advanced_physics_layout.addWidget(self._vcontrol("source_energy_kev", self.physicsSourceEnergySpin))
+			advanced_physics_layout.addWidget(self._vcontrol("reference_energy_kev", self.physicsReferenceEnergySpin))
+			advanced_physics_layout.addWidget(self._vcontrol("energy_exponent", self.physicsEnergyExponentSpin))
+			advanced_physics_layout.addWidget(self._vcontrol("output_mode", self.physicsOutputModeCombo))
+			advanced_physics_layout.addWidget(self._vcontrol("intensity_floor", self.physicsIntensityFloorSpin))
+			advanced_physics_layout.addWidget(self._vcontrol("distance_falloff", self.physicsDistanceFalloffModeCombo))
+			advanced_physics_layout.addWidget(self._vcontrol("distance_ref [mm]", self.physicsDistanceReferenceSpin))
+			advanced_physics_layout.addWidget(self._vcontrol("distance_power", self.physicsDistancePowerSpin))
+			return advancedPhysicsGroup
+		
 		# ── Physics tab: Material filter + Advanced physics ────────────
 		physTab = QWidget()
 		physLayout = QVBoxLayout(physTab)
-		physLayout.setAlignment(Qt.AlignTop | Qt.AlignLeft)
+		physLayout.setAlignment(Qt.AlignTop)
 
-		physicsGroup = QGroupBox("Material filter")
-		self._set_compact_group(physicsGroup)
-		physics_layout = QFormLayout(physicsGroup)
-		self._configure_form_layout(physics_layout)
-		self.physicsMaterialWindowCenterSpin = QDoubleSpinBox()
-		self.physicsMaterialWindowCenterSpin.setRange(-1e6, 1e6)
-		self.physicsMaterialWindowCenterSpin.setDecimals(3)
-		self.physicsMaterialWindowCenterSpin.setSingleStep(1.0)
-		self._set_compact_field(self.physicsMaterialWindowCenterSpin)
-		self.physicsMaterialResponseModeCombo = QComboBox()
-		self.physicsMaterialResponseModeCombo.addItems(["linear", "piecewise_bone", "piecewise_soft_tissue", "bone_threshold"])
-		self._set_compact_field(self.physicsMaterialResponseModeCombo)
-		self.physicsBoneThresholdSpin = QDoubleSpinBox()
-		self.physicsBoneThresholdSpin.setRange(-1e6, 1e6)
-		self.physicsBoneThresholdSpin.setDecimals(3)
-		self.physicsBoneThresholdSpin.setSingleStep(1.0)
-		self._set_compact_field(self.physicsBoneThresholdSpin)
-		self.physicsBoneThresholdSoftnessSpin = QDoubleSpinBox()
-		self.physicsBoneThresholdSoftnessSpin.setRange(0.0, 1e6)
-		self.physicsBoneThresholdSoftnessSpin.setDecimals(3)
-		self.physicsBoneThresholdSoftnessSpin.setSingleStep(1.0)
-		self._set_compact_field(self.physicsBoneThresholdSoftnessSpin)
-		self.physicsMaterialWindowWidthSpin = QDoubleSpinBox()
-		self.physicsMaterialWindowWidthSpin.setRange(0.0, 1e6)
-		self.physicsMaterialWindowWidthSpin.setDecimals(3)
-		self.physicsMaterialWindowWidthSpin.setSingleStep(1.0)
-		self._set_compact_field(self.physicsMaterialWindowWidthSpin)
-		self.physicsMaterialWindowModeCombo = QComboBox()
-		self.physicsMaterialWindowModeCombo.addItems(["hard", "linear", "sigmoid"])
-		self._set_compact_field(self.physicsMaterialWindowModeCombo)
-		self.physicsMaterialWindowSoftnessSpin = QDoubleSpinBox()
-		self.physicsMaterialWindowSoftnessSpin.setRange(0.0, 1e6)
-		self.physicsMaterialWindowSoftnessSpin.setDecimals(3)
-		self.physicsMaterialWindowSoftnessSpin.setSingleStep(1.0)
-		self._set_compact_field(self.physicsMaterialWindowSoftnessSpin)
-		self.physicsAutoBoneButton = QPushButton("Auto bone threshold")
-		self.physicsAutoBoneButton.setSizePolicy(QSizePolicy.Maximum, QSizePolicy.Fixed)
-		physics_layout.addRow("Response:", self.physicsMaterialResponseModeCombo)
-		physics_layout.addRow("Bone threshold [HU]:", self.physicsBoneThresholdSpin)
-		physics_layout.addRow("Bone softness [HU]:", self.physicsBoneThresholdSoftnessSpin)
-		physics_layout.addRow("Center [HU]:", self.physicsMaterialWindowCenterSpin)
-		physics_layout.addRow("Width [HU]:", self.physicsMaterialWindowWidthSpin)
-		physics_layout.addRow("Mode:", self.physicsMaterialWindowModeCombo)
-		physics_layout.addRow("Softness [HU]:", self.physicsMaterialWindowSoftnessSpin)
-		physics_layout.addRow("", self.physicsAutoBoneButton)
+		physicsGroup = _create_physicsGroup(self)
 		physLayout.addWidget(physicsGroup)
 
 		self.physicsAdvancedCheck = QCheckBox("Show advanced")
 		physLayout.addWidget(self.physicsAdvancedCheck)
 
-		self.advancedPhysicsGroup = QGroupBox("Advanced")
-		self._set_compact_group(self.advancedPhysicsGroup)
-		advanced_physics_layout = QFormLayout(self.advancedPhysicsGroup)
-		self._configure_form_layout(advanced_physics_layout)
-		self.physicsMuAirSpin = QDoubleSpinBox()
-		self.physicsMuAirSpin.setRange(-1e6, 1e6)
-		self.physicsMuAirSpin.setDecimals(6)
-		self.physicsMuAirSpin.setSingleStep(0.001)
-		self._set_compact_field(self.physicsMuAirSpin)
-		self.physicsMuWaterSpin = QDoubleSpinBox()
-		self.physicsMuWaterSpin.setRange(-1e6, 1e6)
-		self.physicsMuWaterSpin.setDecimals(6)
-		self.physicsMuWaterSpin.setSingleStep(0.001)
-		self._set_compact_field(self.physicsMuWaterSpin)
-		self.physicsHounsfieldAirSpin = QDoubleSpinBox()
-		self.physicsHounsfieldAirSpin.setRange(-1e6, 1e6)
-		self.physicsHounsfieldAirSpin.setDecimals(3)
-		self.physicsHounsfieldAirSpin.setSingleStep(1.0)
-		self._set_compact_field(self.physicsHounsfieldAirSpin)
-		self.physicsAttenuationScaleSpin = QDoubleSpinBox()
-		self.physicsAttenuationScaleSpin.setRange(0.0, 1e6)
-		self.physicsAttenuationScaleSpin.setDecimals(6)
-		self.physicsAttenuationScaleSpin.setSingleStep(0.01)
-		self._set_compact_field(self.physicsAttenuationScaleSpin)
-		self.physicsSourceEnergySpin = QDoubleSpinBox()
-		self.physicsSourceEnergySpin.setRange(1.0, 1000.0)
-		self.physicsSourceEnergySpin.setDecimals(3)
-		self.physicsSourceEnergySpin.setSingleStep(1.0)
-		self._set_compact_field(self.physicsSourceEnergySpin)
-		self.physicsReferenceEnergySpin = QDoubleSpinBox()
-		self.physicsReferenceEnergySpin.setRange(1.0, 1000.0)
-		self.physicsReferenceEnergySpin.setDecimals(3)
-		self.physicsReferenceEnergySpin.setSingleStep(1.0)
-		self._set_compact_field(self.physicsReferenceEnergySpin)
-		self.physicsEnergyExponentSpin = QDoubleSpinBox()
-		self.physicsEnergyExponentSpin.setRange(0.0, 10.0)
-		self.physicsEnergyExponentSpin.setDecimals(3)
-		self.physicsEnergyExponentSpin.setSingleStep(0.1)
-		self._set_compact_field(self.physicsEnergyExponentSpin)
-		self.physicsOutputModeCombo = QComboBox()
-		self.physicsOutputModeCombo.addItems(["integral", "intensity"])
-		self._set_compact_field(self.physicsOutputModeCombo)
-		self.physicsIntensityFloorSpin = QDoubleSpinBox()
-		self.physicsIntensityFloorSpin.setRange(0.0, 1e6)
-		self.physicsIntensityFloorSpin.setDecimals(6)
-		self.physicsIntensityFloorSpin.setSingleStep(0.001)
-		self._set_compact_field(self.physicsIntensityFloorSpin)
-		self.physicsDistanceFalloffModeCombo = QComboBox()
-		self.physicsDistanceFalloffModeCombo.addItems(["none", "inverse_square"])
-		self._set_compact_field(self.physicsDistanceFalloffModeCombo)
-		self.physicsDistanceReferenceSpin = QDoubleSpinBox()
-		self.physicsDistanceReferenceSpin.setRange(0.0, 1e6)
-		self.physicsDistanceReferenceSpin.setDecimals(3)
-		self.physicsDistanceReferenceSpin.setSingleStep(1.0)
-		self._set_compact_field(self.physicsDistanceReferenceSpin)
-		self.physicsDistancePowerSpin = QDoubleSpinBox()
-		self.physicsDistancePowerSpin.setRange(0.0, 10.0)
-		self.physicsDistancePowerSpin.setDecimals(3)
-		self.physicsDistancePowerSpin.setSingleStep(0.1)
-		self._set_compact_field(self.physicsDistancePowerSpin)
-		advanced_physics_layout.addRow("mu_air:", self.physicsMuAirSpin)
-		advanced_physics_layout.addRow("mu_water:", self.physicsMuWaterSpin)
-		advanced_physics_layout.addRow("hounsfield_air:", self.physicsHounsfieldAirSpin)
-		advanced_physics_layout.addRow("attenuation_scale:", self.physicsAttenuationScaleSpin)
-		advanced_physics_layout.addRow("source_energy_kev:", self.physicsSourceEnergySpin)
-		advanced_physics_layout.addRow("reference_energy_kev:", self.physicsReferenceEnergySpin)
-		advanced_physics_layout.addRow("energy_exponent:", self.physicsEnergyExponentSpin)
-		advanced_physics_layout.addRow("output_mode:", self.physicsOutputModeCombo)
-		advanced_physics_layout.addRow("intensity_floor:", self.physicsIntensityFloorSpin)
-		advanced_physics_layout.addRow("distance_falloff:", self.physicsDistanceFalloffModeCombo)
-		advanced_physics_layout.addRow("distance_ref [mm]:", self.physicsDistanceReferenceSpin)
-		advanced_physics_layout.addRow("distance_power:", self.physicsDistancePowerSpin)
+		self.advancedPhysicsGroup = _create_advancedPhysicsGroup(self)
 		self.advancedPhysicsGroup.setVisible(False)
+		physLayout.setAlignment(self.advancedPhysicsGroup, Qt.AlignTop)
 		physLayout.addWidget(self.advancedPhysicsGroup)
 
 		physLayout.addStretch(1)
-		self.tabs.addTab(physTab, "Physics")
+		return physTab
+	
 
-		# ── Presentation tab ───────────────────────────────────────────
-		presentationTab = QWidget()
-		presentationTabLayout = QVBoxLayout(presentationTab)
-		presentationTabLayout.setAlignment(Qt.AlignTop | Qt.AlignLeft)
-
-		presentationGroup = QGroupBox("Presentation")
-		self._set_compact_group(presentationGroup)
-		presentation_layout = QFormLayout(presentationGroup)
-		self._configure_form_layout(presentation_layout)
-		self.presentationPresetWidget = QWidget()
-		self._set_compact_field(self.presentationPresetWidget)
-		presentation_preset_layout = QHBoxLayout(self.presentationPresetWidget)
-		presentation_preset_layout.setContentsMargins(0, 0, 0, 0)
-		presentation_preset_layout.setSpacing(4)
-		self.presentationPresetCombo = QComboBox()
-		self.presentationPresetCombo.addItems(VirtualXRay.presentation_preset_names())
-		self._set_compact_field(self.presentationPresetCombo)
-		self.applyPresentationPresetButton = QPushButton("Apply")
-		self.applyPresentationPresetButton.setSizePolicy(QSizePolicy.Maximum, QSizePolicy.Fixed)
-		presentation_preset_layout.addWidget(self.presentationPresetCombo)
-		presentation_preset_layout.addWidget(self.applyPresentationPresetButton)
-		self.presentationModeCombo = QComboBox()
-		self.presentationModeCombo.addItems(["digital", "film", "raw"])
-		self._set_compact_field(self.presentationModeCombo)
-		self.presentationInvertCheck = QCheckBox("Invert")
-		self.presentationGammaSpin = QDoubleSpinBox()
-		self.presentationGammaSpin.setRange(0.05, 10.0)
-		self.presentationGammaSpin.setDecimals(3)
-		self.presentationGammaSpin.setSingleStep(0.05)
-		self._set_compact_field(self.presentationGammaSpin)
-		self.presentationContrastSpin = QDoubleSpinBox()
-		self.presentationContrastSpin.setRange(0.05, 10.0)
-		self.presentationContrastSpin.setDecimals(3)
-		self.presentationContrastSpin.setSingleStep(0.05)
-		self._set_compact_field(self.presentationContrastSpin)
-		self.presentationPercentileSpin = QDoubleSpinBox()
-		self.presentationPercentileSpin.setRange(50.0, 100.0)
-		self.presentationPercentileSpin.setDecimals(2)
-		self.presentationPercentileSpin.setSingleStep(0.1)
-		self._set_compact_field(self.presentationPercentileSpin)
-		self.presentationWindowCenterSpin = QDoubleSpinBox()
-		self.presentationWindowCenterSpin.setRange(-1e6, 1e6)
-		self.presentationWindowCenterSpin.setDecimals(3)
-		self.presentationWindowCenterSpin.setSingleStep(0.1)
-		self._set_compact_field(self.presentationWindowCenterSpin)
-		self.presentationWindowWidthSpin = QDoubleSpinBox()
-		self.presentationWindowWidthSpin.setRange(0.0, 1e6)
-		self.presentationWindowWidthSpin.setDecimals(3)
-		self.presentationWindowWidthSpin.setSingleStep(0.1)
-		self._set_compact_field(self.presentationWindowWidthSpin)
-		self.presentationOverlayAnnotationsCheck = QCheckBox("Overlay projected annotations")
-		self.presentationOverlayLabelsCheck = QCheckBox("Show labels")
-		self.presentationOverlayCrossSizeSpin = QSpinBox()
-		self.presentationOverlayCrossSizeSpin.setRange(1, 64)
-		self._set_compact_field(self.presentationOverlayCrossSizeSpin)
-		presentation_layout.addRow("Preset:", self.presentationPresetWidget)
-		presentation_layout.addRow("Mode:", self.presentationModeCombo)
-		presentation_layout.addRow("", self.presentationInvertCheck)
-		presentation_layout.addRow("Gamma:", self.presentationGammaSpin)
-		presentation_layout.addRow("Contrast:", self.presentationContrastSpin)
-		presentation_layout.addRow("Robust [%]:", self.presentationPercentileSpin)
-		presentation_layout.addRow("Window center:", self.presentationWindowCenterSpin)
-		presentation_layout.addRow("Window width:", self.presentationWindowWidthSpin)
-		presentation_layout.addRow("", self.presentationOverlayAnnotationsCheck)
-		presentation_layout.addRow("", self.presentationOverlayLabelsCheck)
-		presentation_layout.addRow("Cross size [px]:", self.presentationOverlayCrossSizeSpin)
-		presentationTabLayout.addWidget(presentationGroup)
-		presentationTabLayout.addStretch(1)
-		self.tabs.addTab(presentationTab, "Presentation")
-
+	def _create_run_tab(self):
 		# ── Run tab ────────────────────────────────────────────────────
 		runTab = QWidget()
 		runTabLayout = QVBoxLayout(runTab)
-		runTabLayout.setAlignment(Qt.AlignTop | Qt.AlignLeft)
+		runTabLayout.setAlignment(Qt.AlignTop)
+		runGroup, runGroupLayout = self._create_flow_group("Run")
+		motionFrameWidget = QWidget()
+		motionFrameWidget.setSizePolicy(QSizePolicy.Maximum, QSizePolicy.Preferred)
+		motionFrameLayout = QHBoxLayout(motionFrameWidget)
+		motionFrameLayout.setContentsMargins(0, 0, 0, 0)
+		motionFrameLayout.setSpacing(4)
+		self.motionFrameModeCombo = QComboBox()
+		self.motionFrameModeCombo.addItem("Active frame", "active")
+		self.motionFrameModeCombo.addItem("All frames", "all")
+		self._set_compact_field(self.motionFrameModeCombo)
+		motionFrameLayout.addWidget(QLabel("Motion frames:"))
+		motionFrameLayout.addWidget(self.motionFrameModeCombo)
+		self._add_flow_control(runGroupLayout, "Motion frames", motionFrameWidget)
+		self.motionFrameInfoLabel = QLabel("For scenes without Motion this setting has no effect.")
+		self.motionFrameInfoLabel.setWordWrap(True)
+		self.motionFrameInfoLabel.setMaximumWidth(320)
 
-		actionsWidget = QWidget()
-		actionsWidget.setSizePolicy(QSizePolicy.Maximum, QSizePolicy.Preferred)
-		actions_layout = QHBoxLayout(actionsWidget)
-		actions_layout.setContentsMargins(0, 0, 0, 0)
-		actions_layout.setSpacing(4)
 		self.refreshButton = QPushButton("Refresh")
-		self.runSimulationButton = QPushButton("Run Simulation")
-		self.updateDisplayButton = QPushButton("Update display")
+		self.runSimulationButton = QPushButton("Run simulation")
+		self.updateDisplayButton = QPushButton("Update view")
+		self.openDetectorImageButton = QPushButton("Open detector")
+		self.cacheStageCombo = QComboBox()
+		self.cacheStageCombo.addItem("Detector", "raw")
+		self.cacheStageCombo.addItem("Integral", "line_integral")
+		self._set_compact_field(self.cacheStageCombo)
+		self.cacheStageCombo.setMinimumContentsLength(8)
+		self.cacheStageCombo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+		self.cacheFormatCombo = QComboBox()
+		self.cacheFormatCombo.addItem("Package", ".npz")
+		self.cacheFormatCombo.addItem("NumPy", ".npy")
+		self.cacheFormatCombo.addItem("Text", ".txt")
+		self.cacheFormatCombo.addItem("CSV", ".csv")
+		self.cacheFormatCombo.addItem("TSV", ".tsv")
+		self._set_compact_field(self.cacheFormatCombo)
+		self.cacheFormatCombo.setMinimumContentsLength(7)
+		self.cacheFormatCombo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+		self.cacheFormatCombo.setToolTip(
+			"Package (*.npz), NumPy (*.npy), Text (*.txt), CSV (*.csv), or TSV (*.tsv)."
+		)
+		self.exportProjectionButton = QPushButton("Export proj.")
+		self.importProjectionButton = QPushButton("Import proj.")
+		self.exportSourcesButton = QPushButton("Export sources")
+		for button in (
+			self.refreshButton,
+			self.runSimulationButton,
+			self.updateDisplayButton,
+			self.openDetectorImageButton,
+			self.exportProjectionButton,
+			self.importProjectionButton,
+			self.exportSourcesButton,
+		):
+			button.setSizePolicy(QSizePolicy.Maximum, QSizePolicy.Fixed)
 		self.updateDisplayButton.setEnabled(False)
+		self.openDetectorImageButton.setEnabled(False)
 		self.renderInfoLabel = QLabel("")
 		self.renderInfoLabel.setWordWrap(True)
 		self.renderInfoLabel.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Preferred)
-		actions_layout.addWidget(self.runSimulationButton)
-		actions_layout.addWidget(self.updateDisplayButton)
-		actions_layout.addWidget(self.refreshButton)
-		runTabLayout.addWidget(actionsWidget)
+		self._add_flow_control(runGroupLayout, "", self.runSimulationButton)
+		self._add_flow_control(runGroupLayout, "", self.updateDisplayButton)
+		self._add_flow_control(runGroupLayout, "", self.openDetectorImageButton)
+		self._add_flow_control(runGroupLayout, "", self.refreshButton)
+		self.presentationInfoLabel = QLabel(
+			"Presentation controls are handled by the generated DetectorImage object."
+		)
+		self.presentationInfoLabel.setWordWrap(True)
+		self.presentationInfoLabel.setMaximumWidth(320)
+		self.presentationInfoLabel.setToolTip(
+			"Display parameters are edited on the generated DetectorImage object."
+		)
+		self._add_flow_control(runGroupLayout, "", self._wrap_flow_widget(self.motionFrameInfoLabel))
+		self._add_flow_control(runGroupLayout, "", self._wrap_flow_widget(self.presentationInfoLabel))
+		runTabLayout.addWidget(runGroup)
+		cacheGroup, cacheGroupLayout = self._create_flow_group("Cache")
+		self.cacheSelectorsWidget = QWidget()
+		self._set_compact_field(self.cacheSelectorsWidget)
+		cacheSelectorsLayout = FlowLayout(self.cacheSelectorsWidget, spacing=4)
+		cacheSelectorsLayout.setContentsMargins(0, 0, 0, 0)
+		cacheSelectorsLayout.addWidget(self.cacheStageCombo)
+		cacheSelectorsLayout.addWidget(self.cacheFormatCombo)
+		self.cacheActionsWidget = QWidget()
+		self._set_compact_field(self.cacheActionsWidget)
+		cacheActionsLayout = FlowLayout(self.cacheActionsWidget, spacing=4)
+		cacheActionsLayout.setContentsMargins(0, 0, 0, 0)
+		cacheActionsLayout.addWidget(self.exportProjectionButton)
+		cacheActionsLayout.addWidget(self.importProjectionButton)
+		cacheActionsLayout.addWidget(self.exportSourcesButton)
+		self._add_flow_control(cacheGroupLayout, "Data", self.cacheSelectorsWidget)
+		self._add_flow_control(cacheGroupLayout, "Actions", self.cacheActionsWidget)
+		runTabLayout.addWidget(cacheGroup)
 		self.progressBar = QProgressBar()
 		self.progressBar.setRange(0, 100)
 		self.progressBar.setValue(0)
@@ -520,8 +476,28 @@ class PropVirtualXRay(PropWidget):
 		runTabLayout.addWidget(self.progressBar)
 		runTabLayout.addWidget(self.renderInfoLabel)
 		runTabLayout.addStretch(1)
-		# self.tabs.addTab(runTab, "Run")
+		return runTab
 
+	def _setup_ui(self):
+		"""Create the full property form for detector, source and sampling parameters."""
+		layout = QVBoxLayout(self)
+		layout.setContentsMargins(0, 0, 0, 0)
+		layout.setAlignment(Qt.AlignTop | Qt.AlignLeft)
+		self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
+
+		self.tabs = QTabWidget()
+		self.tabs.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+		# layout.addWidget(self.tabs)
+
+		# ── Geometry tab: Scene + Detector + Source + Sampling + Advanced source ──
+		geomTab = self._create_geom_tab()
+		self.tabs.addTab(geomTab, "Geometry")
+
+		# ── Physics tab: Material filter + Advanced physics ────────────
+		physTab = self._create_phys_tab()
+		self.tabs.addTab(physTab, "Physics")
+
+		runTab = self._create_run_tab()
 		layout.addWidget(runTab)
 		layout.addWidget(self.tabs)
 
@@ -541,7 +517,9 @@ class PropVirtualXRay(PropWidget):
 		sourcesTabLayout.setAlignment(Qt.AlignTop)
 
 		self._sourcesCombo = QComboBox()
-		self._sourcesCombo.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+		self._sourcesCombo.setSizePolicy(QSizePolicy.Maximum, QSizePolicy.Fixed)
+		self._sourcesCombo.setMinimumContentsLength(16)
+		self._sourcesCombo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
 		sourcesTabLayout.addWidget(self._sourcesCombo)
 
 		scroll = QScrollArea()
@@ -554,10 +532,7 @@ class PropVirtualXRay(PropWidget):
 
 		self._sourcesCombo.currentIndexChanged.connect(self._sourcesStack.setCurrentIndex)
 
-		self._sources_tab_index = self.tabs.insertTab(
-			# self.tabs.count() - 1, sourcesTab, "Sources"
-			0, sourcesTab, "Sources"
-		)
+		self._sources_tab_index = self.tabs.insertTab(0, sourcesTab, "Sources")
 
 	def _rebuild_sources_tab(self, obj: VirtualXRay):
 		"""Rebuild per-source controls to match the current scene tree."""
@@ -591,7 +566,7 @@ class PropVirtualXRay(PropWidget):
 			lbl.setWordWrap(True)
 			pl_layout.addWidget(lbl)
 			self._sourcesStack.addWidget(placeholder)
-			self._sourcesCombo.addItem("—")
+			self._sourcesCombo.addItem("-")
 			self._sourcesCombo.blockSignals(False)
 			return
 
@@ -621,11 +596,7 @@ class PropVirtualXRay(PropWidget):
 		layout.setSpacing(6)
 
 		def _section(title):
-			box = QGroupBox(title)
-			self._set_compact_group(box)
-			form = QFormLayout(box)
-			self._configure_form_layout(form)
-			form.setContentsMargins(6, 6, 6, 6)
+			box, form = self._create_flow_group(title)
 			layout.addWidget(box)
 			return form
 
@@ -635,37 +606,41 @@ class PropVirtualXRay(PropWidget):
 
 		enabled_check = QCheckBox("Enabled")
 		enabled_check.setChecked(bool(source_obj.xray_source_enabled))
-		source_form.addRow("", enabled_check)
+		self._add_flow_control(source_form, "", enabled_check)
 
 		scale_spin = QDoubleSpinBox()
 		scale_spin.setRange(-1e3, 1e3)
 		scale_spin.setDecimals(6)
 		scale_spin.setSingleStep(0.05)
 		scale_spin.setValue(float(source_obj.xray_scalar_scale))
-		source_form.addRow("Scalar scale:", scale_spin)
+		self._set_compact_field(scale_spin)
+		self._add_flow_control(source_form, "Scalar scale", scale_spin)
 
 		bias_spin = QDoubleSpinBox()
 		bias_spin.setRange(-1e6, 1e6)
 		bias_spin.setDecimals(3)
 		bias_spin.setSingleStep(10.0)
 		bias_spin.setValue(float(source_obj.xray_scalar_bias))
-		source_form.addRow("Scalar bias:", bias_spin)
+		self._set_compact_field(bias_spin)
+		self._add_flow_control(source_form, "Scalar bias", bias_spin)
 
 		atten_spin = QDoubleSpinBox()
 		atten_spin.setRange(0.0, 1e6)
 		atten_spin.setDecimals(6)
 		atten_spin.setSingleStep(0.05)
 		atten_spin.setValue(float(source_obj.xray_attenuation_multiplier))
-		source_form.addRow("Attenuation x:", atten_spin)
+		self._set_compact_field(atten_spin)
+		self._add_flow_control(source_form, "Attenuation x", atten_spin)
 
 		material_override_check = QCheckBox("Use individual material response")
 		material_override_check.setChecked(bool(material_config.enabled))
-		material_form.addRow("", material_override_check)
+		self._add_flow_control(material_form, "", material_override_check)
 
 		material_response_combo = QComboBox()
 		material_response_combo.addItems(["linear", "piecewise_bone", "piecewise_soft_tissue", "bone_threshold"])
 		material_response_combo.setCurrentText(str(material_config.mode))
-		material_form.addRow("Response:", material_response_combo)
+		self._set_compact_field(material_response_combo)
+		self._add_flow_control(material_form, "Response", material_response_combo)
 
 		material_threshold_spin = QDoubleSpinBox()
 		material_threshold_spin.setRange(-1e6, 1e6)
@@ -675,14 +650,16 @@ class PropVirtualXRay(PropWidget):
 			0.0 if material_config.bone_threshold_hu is None
 			else float(material_config.bone_threshold_hu)
 		)
-		material_form.addRow("Bone threshold:", material_threshold_spin)
+		self._set_compact_field(material_threshold_spin)
+		self._add_flow_control(material_form, "Bone threshold", material_threshold_spin)
 
 		material_softness_spin = QDoubleSpinBox()
 		material_softness_spin.setRange(0.0, 1e6)
 		material_softness_spin.setDecimals(3)
 		material_softness_spin.setSingleStep(10.0)
 		material_softness_spin.setValue(float(material_config.bone_threshold_softness))
-		material_form.addRow("Threshold soft.:", material_softness_spin)
+		self._set_compact_field(material_softness_spin)
+		self._add_flow_control(material_form, "Threshold soft.", material_softness_spin)
 
 		material_window_center_spin = QDoubleSpinBox()
 		material_window_center_spin.setRange(-1e6, 1e6)
@@ -692,7 +669,8 @@ class PropVirtualXRay(PropWidget):
 			0.0 if material_config.window_center is None
 			else float(material_config.window_center)
 		)
-		material_form.addRow("Window center:", material_window_center_spin)
+		self._set_compact_field(material_window_center_spin)
+		self._add_flow_control(material_form, "Window center", material_window_center_spin)
 
 		material_window_width_spin = QDoubleSpinBox()
 		material_window_width_spin.setRange(0.0, 1e6)
@@ -702,19 +680,22 @@ class PropVirtualXRay(PropWidget):
 			0.0 if material_config.window_width is None
 			else float(material_config.window_width)
 		)
-		material_form.addRow("Window width:", material_window_width_spin)
+		self._set_compact_field(material_window_width_spin)
+		self._add_flow_control(material_form, "Window width", material_window_width_spin)
 
 		material_window_mode_combo = QComboBox()
 		material_window_mode_combo.addItems(["hard", "linear", "sigmoid"])
 		material_window_mode_combo.setCurrentText(str(material_config.window_mode))
-		material_form.addRow("Window mode:", material_window_mode_combo)
+		self._set_compact_field(material_window_mode_combo)
+		self._add_flow_control(material_form, "Window mode", material_window_mode_combo)
 
 		material_window_softness_spin = QDoubleSpinBox()
 		material_window_softness_spin.setRange(0.0, 1e6)
 		material_window_softness_spin.setDecimals(3)
 		material_window_softness_spin.setSingleStep(10.0)
 		material_window_softness_spin.setValue(float(material_config.window_softness))
-		material_form.addRow("Window soft.:", material_window_softness_spin)
+		self._set_compact_field(material_window_softness_spin)
+		self._add_flow_control(material_form, "Window soft.", material_window_softness_spin)
 
 		def _update_material_override_widgets():
 			override_enabled = bool(material_override_check.isChecked())
@@ -737,7 +718,8 @@ class PropVirtualXRay(PropWidget):
 			interp_combo = QComboBox()
 			interp_combo.addItems(["default", "nearest", "linear", "cubic"])
 			interp_combo.setCurrentText(str(source_obj.xray_interpolation_override))
-			type_form.addRow("Interpolation:", interp_combo)
+			self._set_compact_field(interp_combo)
+			self._add_flow_control(type_form, "Interpolation", interp_combo)
 
 			backend_combo = QComboBox()
 			backend_combo.addItems(["sampling", "siddon"])
@@ -746,11 +728,12 @@ class PropVirtualXRay(PropWidget):
 				"siddon  – exact voxel traversal (chord-length, step_mm independent)"
 			)
 			backend_combo.setCurrentText(str(getattr(source_obj, "xray_volume_backend", "sampling")))
-			type_form.addRow("Backend:", backend_combo)
+			self._set_compact_field(backend_combo)
+			self._add_flow_control(type_form, "Backend", backend_combo)
 
 			fill_check = QCheckBox("Use explicit fill value")
 			fill_check.setChecked(bool(source_obj.xray_fill_value_override_enabled))
-			type_form.addRow("", fill_check)
+			self._add_flow_control(type_form, "", fill_check)
 
 			fill_spin = QDoubleSpinBox()
 			fill_spin.setRange(-1e9, 1e9)
@@ -758,7 +741,8 @@ class PropVirtualXRay(PropWidget):
 			fill_spin.setSingleStep(10.0)
 			fill_spin.setValue(float(source_obj.xray_fill_value_override))
 			fill_spin.setEnabled(bool(source_obj.xray_fill_value_override_enabled))
-			type_form.addRow("Fill value:", fill_spin)
+			self._set_compact_field(fill_spin)
+			self._add_flow_control(type_form, "Fill value", fill_spin)
 
 			def _on_vol_changed(
 				_ref=src_ref, _en=enabled_check, _sc=scale_spin, _bi=bias_spin,
@@ -814,19 +798,22 @@ class PropVirtualXRay(PropWidget):
 			backend_combo = QComboBox()
 			backend_combo.addItems(["analytic_bvh", "projected_intersection_list"])
 			backend_combo.setCurrentText(str(getattr(source_obj, "xray_mesh_backend", "analytic_bvh")))
-			type_form.addRow("Backend:", backend_combo)
+			self._set_compact_field(backend_combo)
+			self._add_flow_control(type_form, "Backend", backend_combo)
 
 			mode_combo = QComboBox()
 			mode_combo.addItems(["solid", "shell"])
 			mode_combo.setCurrentText(str(source_obj.xray_mesh_mode))
-			type_form.addRow("Mode:", mode_combo)
+			self._set_compact_field(mode_combo)
+			self._add_flow_control(type_form, "Mode", mode_combo)
 
 			scalar_val_spin = QDoubleSpinBox()
 			scalar_val_spin.setRange(-1e6, 1e6)
 			scalar_val_spin.setDecimals(3)
 			scalar_val_spin.setSingleStep(10.0)
 			scalar_val_spin.setValue(float(source_obj.xray_mesh_scalar_value))
-			type_form.addRow("Scalar value:", scalar_val_spin)
+			self._set_compact_field(scalar_val_spin)
+			self._add_flow_control(type_form, "Scalar value", scalar_val_spin)
 
 			shell_spin = QDoubleSpinBox()
 			shell_spin.setRange(0.001, 1e6)
@@ -834,7 +821,8 @@ class PropVirtualXRay(PropWidget):
 			shell_spin.setSingleStep(0.1)
 			shell_spin.setValue(float(source_obj.xray_mesh_shell_thickness_mm))
 			shell_spin.setEnabled(str(source_obj.xray_mesh_mode).lower() == "shell")
-			type_form.addRow("Shell [mm]:", shell_spin)
+			self._set_compact_field(shell_spin)
+			self._add_flow_control(type_form, "Shell [mm]", shell_spin)
 
 			def _on_mesh_changed(
 				_ref=src_ref, _en=enabled_check, _sc=scale_spin, _bi=bias_spin,
@@ -898,13 +886,85 @@ class PropVirtualXRay(PropWidget):
 		layout.setFieldGrowthPolicy(QFormLayout.FieldsStayAtSizeHint)
 		layout.setRowWrapPolicy(QFormLayout.DontWrapRows)
 
-	def _set_compact_field(self, widget):
-		"""Prefer size-hint width for editor widgets used inside form layouts."""
-		widget.setSizePolicy(QSizePolicy.Maximum, widget.sizePolicy().verticalPolicy())
+	def _add_labeled_control(self, layout, label_text, control):
+		"""Add one compact 'label over control' block to a vertical layout."""
+		label = QLabel(f"{label_text}:")
+		label.setSizePolicy(QSizePolicy.Maximum, QSizePolicy.Preferred)
+		layout.addWidget(label)
+		layout.addWidget(control)
 
-	def _set_compact_group(self, group):
-		"""Keep group boxes content-sized instead of letting them dictate full tab width."""
-		group.setSizePolicy(QSizePolicy.Maximum, QSizePolicy.Preferred)
+	def _width_debug_label(self, widget):
+		"""Return one compact widget label for width-constraint diagnostics."""
+		text = ""
+		for attr_name in ("text", "windowTitle", "title", "currentText"):
+			attr = getattr(widget, attr_name, None)
+			if callable(attr):
+				try:
+					text = str(attr() or "").strip()
+				except Exception:
+					text = ""
+			if text:
+				break
+		text = text.replace("\n", " ")
+		if len(text) > 40:
+			text = text[:37] + "..."
+		return f"{widget.__class__.__name__}('{text}')" if text else widget.__class__.__name__
+
+	def _set_render_info_text(self, text):
+		"""Keep status text readable without letting it dominate the dock width."""
+		full_text = str(text)
+		short_text = full_text
+		if len(short_text) > 72:
+			short_text = short_text[:69].rstrip() + "..."
+		self.renderInfoLabel.setText(short_text)
+		self.renderInfoLabel.setToolTip(full_text)
+
+	def _maybe_report_width_constraints(self):
+		"""Log the widest size hints in this panel when width debugging is enabled."""
+		debug_flag = os.environ.get("DPVISION_DEBUG_PROP_WIDTHS", "").strip().lower()
+		if debug_flag not in {"1", "true", "yes", "on"}:
+			return
+		candidates = []
+		for widget in [self] + self.findChildren(QWidget):
+			if not widget.isVisible():
+				continue
+			size_hint_width = widget.sizeHint().width()
+			minimum_hint_width = widget.minimumSizeHint().width()
+			minimum_width = widget.minimumWidth()
+			policy = widget.sizePolicy().horizontalPolicy()
+			candidates.append({
+				"widget": widget,
+				"label": self._width_debug_label(widget),
+				"size_hint": int(size_hint_width),
+				"minimum_hint": int(minimum_hint_width),
+				"minimum_width": int(minimum_width),
+				"policy": int(policy),
+			})
+		candidates.sort(
+			key=lambda item: (
+				item["minimum_hint"],
+				item["size_hint"],
+				item["minimum_width"],
+			),
+			reverse=True,
+		)
+		_log.warning("PropVirtualXRay width audit: top contributors")
+		for item in candidates[:20]:
+			_log.warning(
+				"  minHint=%s sizeHint=%s minWidth=%s policy=%s %s",
+				item["minimum_hint"],
+				item["size_hint"],
+				item["minimum_width"],
+				item["policy"],
+				item["label"],
+			)
+
+	def _set_advanced_physics_visible(self, visible):
+		"""Toggle advanced physics and refresh wrapped geometry in the dock."""
+		self.advancedPhysicsGroup.setVisible(visible)
+		self.advancedPhysicsGroup.updateGeometry()
+		self.tabs.updateGeometry()
+		self.updateGeometry()
 
 	def _connect_signals(self):
 		"""Connect all editor widgets to their slots."""
@@ -929,22 +989,12 @@ class PropVirtualXRay(PropWidget):
 		self.physicsMaterialResponseModeCombo.currentTextChanged.connect(self.on_physics_material_response_changed)
 		self.physicsBoneThresholdSpin.valueChanged.connect(self.on_physics_bone_threshold_changed)
 		self.physicsBoneThresholdSoftnessSpin.valueChanged.connect(self.on_physics_bone_threshold_softness_changed)
+		self.physicsEditCustomCurveButton.clicked.connect(self.on_edit_custom_material_response_curve)
 		self.physicsMaterialWindowCenterSpin.valueChanged.connect(self.on_physics_material_window_changed)
 		self.physicsMaterialWindowWidthSpin.valueChanged.connect(self.on_physics_material_window_changed)
 		self.physicsMaterialWindowModeCombo.currentTextChanged.connect(self.on_physics_material_window_mode_changed)
 		self.physicsMaterialWindowSoftnessSpin.valueChanged.connect(self.on_physics_material_window_softness_changed)
 		self.physicsAutoBoneButton.clicked.connect(self.on_auto_bone_from_scene)
-		self.presentationModeCombo.currentTextChanged.connect(self.on_presentation_mode_changed)
-		self.presentationInvertCheck.toggled.connect(self.on_presentation_invert_changed)
-		self.presentationGammaSpin.valueChanged.connect(self.on_presentation_gamma_changed)
-		self.presentationContrastSpin.valueChanged.connect(self.on_presentation_contrast_changed)
-		self.presentationPercentileSpin.valueChanged.connect(self.on_presentation_percentile_changed)
-		self.presentationWindowCenterSpin.valueChanged.connect(self.on_presentation_window_changed)
-		self.presentationWindowWidthSpin.valueChanged.connect(self.on_presentation_window_changed)
-		self.presentationOverlayAnnotationsCheck.toggled.connect(self.on_presentation_overlay_annotations_changed)
-		self.presentationOverlayLabelsCheck.toggled.connect(self.on_presentation_overlay_labels_changed)
-		self.presentationOverlayCrossSizeSpin.valueChanged.connect(self.on_presentation_overlay_cross_size_changed)
-		self.applyPresentationPresetButton.clicked.connect(self.on_apply_presentation_preset)
 		self.physicsMuAirSpin.valueChanged.connect(self.on_advanced_physics_changed)
 		self.physicsMuWaterSpin.valueChanged.connect(self.on_advanced_physics_changed)
 		self.physicsHounsfieldAirSpin.valueChanged.connect(self.on_advanced_physics_changed)
@@ -965,11 +1015,16 @@ class PropVirtualXRay(PropWidget):
 		self.sourcePreprocessOutputHighSpin.valueChanged.connect(self.on_advanced_source_changed)
 		self.sourceUseFillValueCheck.toggled.connect(self.on_advanced_source_changed)
 		self.sourceFillValueSpin.valueChanged.connect(self.on_advanced_source_changed)
+		self.motionFrameModeCombo.currentIndexChanged.connect(self.on_motion_frame_mode_changed)
 		self.geometryAdvancedCheck.toggled.connect(lambda checked: self.advancedSourceGroup.setVisible(checked))
-		self.physicsAdvancedCheck.toggled.connect(lambda checked: self.advancedPhysicsGroup.setVisible(checked))
+		self.physicsAdvancedCheck.toggled.connect(self._set_advanced_physics_visible)
 		self.refreshButton.clicked.connect(self.on_refresh_requested)
 		self.runSimulationButton.clicked.connect(self.on_run_simulation)
 		self.updateDisplayButton.clicked.connect(self.on_update_display)
+		self.openDetectorImageButton.clicked.connect(self.on_open_detector_image)
+		self.exportProjectionButton.clicked.connect(self.on_export_projection_requested)
+		self.importProjectionButton.clicked.connect(self.on_import_projection_requested)
+		self.exportSourcesButton.clicked.connect(self.on_export_source_projections_requested)
 
 	@staticmethod
 	def create(m, parent=0):
@@ -1002,17 +1057,6 @@ class PropVirtualXRay(PropWidget):
 			self.physicsMaterialWindowWidthSpin,
 			self.physicsMaterialWindowModeCombo,
 			self.physicsMaterialWindowSoftnessSpin,
-			self.presentationModeCombo,
-			self.presentationPresetCombo,
-			self.presentationInvertCheck,
-			self.presentationGammaSpin,
-			self.presentationContrastSpin,
-			self.presentationPercentileSpin,
-			self.presentationWindowCenterSpin,
-			self.presentationWindowWidthSpin,
-			self.presentationOverlayAnnotationsCheck,
-			self.presentationOverlayLabelsCheck,
-			self.presentationOverlayCrossSizeSpin,
 			self.physicsMuAirSpin,
 			self.physicsMuWaterSpin,
 			self.physicsHounsfieldAirSpin,
@@ -1033,6 +1077,7 @@ class PropVirtualXRay(PropWidget):
 			self.sourcePreprocessOutputHighSpin,
 			self.sourceUseFillValueCheck,
 			self.sourceFillValueSpin,
+			self.motionFrameModeCombo,
 		):
 			widget.blockSignals(b)
 
@@ -1054,21 +1099,6 @@ class PropVirtualXRay(PropWidget):
 		self.depthAlignAxisButton.setEnabled(is_planar)
 		self.depthAlignOriginButton.setEnabled(is_planar)
 
-	def _update_presentation_visibility(self, obj: VirtualXRay):
-		"""Enable only presentation controls relevant to the selected display mode."""
-		mode = str(obj.presentation_mode).lower()
-		is_raw = mode == "raw"
-		is_digital = mode == "digital"
-		self.presentationInvertCheck.setEnabled(not is_raw)
-		self.presentationGammaSpin.setEnabled(not is_raw)
-		self.presentationContrastSpin.setEnabled(not is_raw)
-		self.presentationPercentileSpin.setEnabled(not is_raw)
-		self.presentationWindowCenterSpin.setEnabled(is_digital)
-		self.presentationWindowWidthSpin.setEnabled(is_digital)
-		overlay_enabled = bool(getattr(obj, "presentation_overlay_annotations", False))
-		self.presentationOverlayLabelsCheck.setEnabled(overlay_enabled)
-		self.presentationOverlayCrossSizeSpin.setEnabled(overlay_enabled)
-
 	def _update_physics_visibility(self, obj: VirtualXRay):
 		"""Enable only physics controls relevant to the selected material window mode."""
 		response_mode = str(obj.physics_material_response_mode).lower()
@@ -1078,6 +1108,7 @@ class PropVirtualXRay(PropWidget):
 		distance_enabled = str(getattr(obj, "physics_source_distance_falloff_mode", "none")).lower() != "none"
 		self.physicsBoneThresholdSpin.setEnabled(uses_bone_threshold)
 		self.physicsBoneThresholdSoftnessSpin.setEnabled(uses_bone_threshold)
+		self.physicsEditCustomCurveButton.setEnabled(response_mode == "custom")
 		self.physicsMaterialWindowModeCombo.setEnabled(width_enabled)
 		self.physicsMaterialWindowSoftnessSpin.setEnabled(width_enabled and mode in {"linear", "sigmoid"})
 		self.physicsIntensityFloorSpin.setEnabled(str(obj.physics_output_mode).lower() == "intensity")
@@ -1126,16 +1157,6 @@ class PropVirtualXRay(PropWidget):
 		self.physicsMaterialWindowWidthSpin.setValue(0.0 if obj.physics_material_window_width is None else float(obj.physics_material_window_width))
 		self.physicsMaterialWindowModeCombo.setCurrentText(str(obj.physics_material_window_mode))
 		self.physicsMaterialWindowSoftnessSpin.setValue(float(obj.physics_material_window_softness))
-		self.presentationModeCombo.setCurrentText(str(obj.presentation_mode))
-		self.presentationInvertCheck.setChecked(bool(obj.presentation_invert))
-		self.presentationGammaSpin.setValue(float(obj.presentation_gamma))
-		self.presentationContrastSpin.setValue(float(obj.presentation_contrast))
-		self.presentationPercentileSpin.setValue(float(obj.presentation_robust_percentile))
-		self.presentationWindowCenterSpin.setValue(0.0 if obj.presentation_window_center is None else float(obj.presentation_window_center))
-		self.presentationWindowWidthSpin.setValue(0.0 if obj.presentation_window_width is None else float(obj.presentation_window_width))
-		self.presentationOverlayAnnotationsCheck.setChecked(bool(getattr(obj, "presentation_overlay_annotations", False)))
-		self.presentationOverlayLabelsCheck.setChecked(bool(getattr(obj, "presentation_overlay_labels", False)))
-		self.presentationOverlayCrossSizeSpin.setValue(int(getattr(obj, "presentation_overlay_cross_size_px", 6)))
 		self.physicsMuAirSpin.setValue(float(obj.physics_mu_air))
 		self.physicsMuWaterSpin.setValue(float(obj.physics_mu_water))
 		self.physicsHounsfieldAirSpin.setValue(float(obj.physics_hounsfield_air))
@@ -1156,16 +1177,22 @@ class PropVirtualXRay(PropWidget):
 		self.sourcePreprocessOutputHighSpin.setValue(float(obj.source_preprocess_output_high))
 		self.sourceUseFillValueCheck.setChecked(obj.source_fill_value is not None)
 		self.sourceFillValueSpin.setValue(0.0 if obj.source_fill_value is None else float(obj.source_fill_value))
+		motion_frame_mode = str(getattr(obj, "motion_frame_mode", "active")).strip().lower()
+		motion_frame_mode_index = self.motionFrameModeCombo.findData(motion_frame_mode)
+		self.motionFrameModeCombo.setCurrentIndex(0 if motion_frame_mode_index < 0 else motion_frame_mode_index)
 		self.volumesLabel.setText(str(len(obj.collect_xray_objects())))
-		self.renderInfoLabel.setText(obj.info())
+		self._set_render_info_text(obj.info())
 		self.updateDisplayButton.setEnabled(obj.last_raw_projection is not None)
+		self.openDetectorImageButton.setEnabled(isinstance(getattr(obj, "last_projection_image", None), DetectorImage))
+		self.exportProjectionButton.setEnabled(obj.last_raw_projection is not None or getattr(obj, "last_line_integral_projection", None) is not None)
+		self.exportSourcesButton.setEnabled(bool(getattr(obj, "last_source_projections", [])))
 		self._update_mode_visibility(obj)
 		self._update_depth_window_visibility(obj)
 		self._update_physics_visibility(obj)
 		self._update_advanced_source_visibility(obj)
-		self._update_presentation_visibility(obj)
 		self._rebuild_sources_tab(obj)
 		self.blockAll(False)
+		self._maybe_report_width_constraints()
 
 	def _after_change(self, obj: VirtualXRay):
 		"""Refresh dependent state after changing one property."""
@@ -1308,6 +1335,43 @@ class PropVirtualXRay(PropWidget):
 		obj.physics_material_response_mode = str(value)
 		self._after_change(obj)
 
+	@pyqtSlot()
+	def on_edit_custom_material_response_curve(self):
+		"""Open the shared curve editor for the custom HU-to-attenuation response."""
+		obj = self.obj_ref()
+		if obj is None:
+			return
+		current_points = XRayPhysicsModel.sanitize_material_response_curve_points(
+			getattr(obj, "physics_material_response_curve_points", None)
+		)
+		obj.physics_material_response_curve_points = list(current_points)
+		y_max = max(
+			0.06,
+			float(getattr(obj, "physics_mu_water", 0.02)) * 4.0,
+			max(float(point[1]) for point in current_points),
+		)
+		dialog = TransferCurveDialog(
+			obj,
+			on_curve_changed=lambda: self._after_change(obj),
+			parent=self,
+			title=f"Material Response Curve: {obj.label}",
+			points_getter=lambda: list(obj.physics_material_response_curve_points),
+			points_setter=lambda points: setattr(
+				obj,
+				"physics_material_response_curve_points",
+				XRayPhysicsModel.sanitize_material_response_curve_points(points),
+			),
+			preview_provider=lambda **_kwargs: {},
+			scope_text_provider=lambda: "Custom HU-to-mu response curve used when Physics -> Response = custom.",
+			x_label="HU",
+			y_label="mu",
+			x_range=(-1000.0, 4000.0),
+			y_range=(0.0, y_max),
+			show_histogram=False,
+			lock_endpoints_x=(True, True),
+		)
+		dialog.exec_()
+
 	@pyqtSlot(float)
 	def on_physics_bone_threshold_changed(self, value):
 		"""Store the HU threshold used by the threshold-driven bone response."""
@@ -1358,90 +1422,16 @@ class PropVirtualXRay(PropWidget):
 			QMessageBox.critical(self, "Auto bone estimation error", str(exc))
 			return
 		self._after_change(obj)
-		self.renderInfoLabel.setText(
+		self._set_render_info_text(
 			f"{obj.info()}\nAuto bone threshold: T={estimate['threshold']:.0f} HU"
 		)
 
-	@pyqtSlot(str)
-	def on_presentation_mode_changed(self, value):
-		"""Store the currently selected presentation mode."""
-		obj = self.obj_ref()
-		obj.presentation_mode = str(value)
-		self._after_change(obj)
-
-	@pyqtSlot(bool)
-	def on_presentation_invert_changed(self, value):
-		"""Store the inversion state of the presentation model."""
-		obj = self.obj_ref()
-		obj.presentation_invert = bool(value)
-		self._after_change(obj)
-
-	@pyqtSlot(float)
-	def on_presentation_gamma_changed(self, value):
-		"""Store the gamma applied by the presentation model."""
-		obj = self.obj_ref()
-		obj.presentation_gamma = max(0.05, float(value))
-		self._after_change(obj)
-
-	@pyqtSlot(float)
-	def on_presentation_contrast_changed(self, value):
-		"""Store the contrast applied by the presentation model."""
-		obj = self.obj_ref()
-		obj.presentation_contrast = max(0.05, float(value))
-		self._after_change(obj)
-
-	@pyqtSlot(float)
-	def on_presentation_percentile_changed(self, value):
-		"""Store the robust percentile used by film-like and digital presentation."""
-		obj = self.obj_ref()
-		obj.presentation_robust_percentile = min(100.0, max(50.0, float(value)))
-		self._after_change(obj)
-
-	@pyqtSlot()
-	def on_presentation_window_changed(self):
-		"""Store optional digital-radiography window center and width."""
-		obj = self.obj_ref()
-		center = float(self.presentationWindowCenterSpin.value())
-		width = float(self.presentationWindowWidthSpin.value())
-		obj.presentation_window_center = center if width > 0.0 else None
-		obj.presentation_window_width = width if width > 0.0 else None
-		self._after_change(obj)
-
-	@pyqtSlot(bool)
-	def on_presentation_overlay_annotations_changed(self, value):
-		"""Store whether projected annotations should be overlaid on the display image."""
-		obj = self.obj_ref()
-		obj.presentation_overlay_annotations = bool(value)
-		self._after_change(obj)
-
-	@pyqtSlot(bool)
-	def on_presentation_overlay_labels_changed(self, value):
-		"""Store whether projected annotation labels should be painted on the display image."""
-		obj = self.obj_ref()
-		obj.presentation_overlay_labels = bool(value)
-		self._after_change(obj)
-
-	@pyqtSlot(int)
-	def on_presentation_overlay_cross_size_changed(self, value):
-		"""Store the marker size used when projected annotations are overlaid on the display image."""
-		obj = self.obj_ref()
-		obj.presentation_overlay_cross_size_px = max(1, int(value))
-		self._after_change(obj)
-
-	@pyqtSlot()
-	def on_apply_presentation_preset(self):
-		"""Apply one predefined presentation preset for quick visual comparison."""
-		obj = self.obj_ref()
-		if obj is None:
-			return
-		obj.apply_presentation_preset(self.presentationPresetCombo.currentText())
-		self._after_change(obj)
 
 	@pyqtSlot()
 	def on_refresh_requested(self):
 		"""Refresh the source count and textual scene summary."""
 		obj = self.obj_ref()
-		self.renderInfoLabel.setText(obj.info())
+		self._set_render_info_text(obj.info())
 		self.volumesLabel.setText(str(len(obj.collect_xray_objects())))
 
 	@pyqtSlot()
@@ -1476,55 +1466,30 @@ class PropVirtualXRay(PropWidget):
 		obj.source_fill_value = float(self.sourceFillValueSpin.value()) if self.sourceUseFillValueCheck.isChecked() else None
 		self._after_change(obj)
 
-	@pyqtSlot()
-	def _display_image_array(self, obj, display_image):
-		"""Convert a float display image to uint8 and either create or update one workspace image object."""
-		mode = str(obj.presentation_mode).lower()
-		if mode == "raw":
-			image_u8 = normalize_projection_to_uint8(
-				display_image,
-				robust_percentile=float(obj.presentation_robust_percentile),
-				invert=False,
-			)
-		else:
-			image_u8 = normalize_projection_to_uint8(
-				display_image,
-				fixed_range=(0.0, 1.0),
-				invert=False,
-			)
-		overlay_enabled = bool(getattr(obj, "presentation_overlay_annotations", False))
-		image_u8 = np.ascontiguousarray(np.flipud(image_u8))
-		height, width = image_u8.shape[:2]
-		if image_u8.ndim == 2 and not overlay_enabled:
-			qimage = QImage(
-				image_u8.data,
-				width,
-				height,
-				image_u8.strides[0],
-				QImage.Format_Grayscale8,
-			).copy()
-		else:
-			if image_u8.ndim == 2:
-				image_u8 = np.ascontiguousarray(np.repeat(image_u8[:, :, None], 3, axis=2))
-			qimage = QImage(
-				image_u8.data,
-				width,
-				height,
-				image_u8.strides[0],
-				QImage.Format_RGB888,
-			).copy()
-		self._paint_projected_overlays(qimage, obj)
+	@pyqtSlot(int)
+	def on_motion_frame_mode_changed(self, _index):
+		"""Store whether projection should use one active frame or all motion frames."""
+		obj = self.obj_ref()
+		if obj is None:
+			return
+		obj.motion_frame_mode = str(self.motionFrameModeCombo.currentData() or "active")
+		self._after_change(obj)
+
+	def _display_image_array(self, obj, auto_window=False):
+		"""Create or update one plugin-local detector image object from the cached raw projection."""
+		if obj.last_raw_projection is None:
+			return
 		image_obj = getattr(obj, "last_projection_image", None)
-		if isinstance(image_obj, Image) and self._is_image_in_workspace(image_obj):
-			image_obj.setImage(qimage)
+		if isinstance(image_obj, DetectorImage) and self._is_image_in_workspace(image_obj):
+			image_obj.sync_from_virtual_xray(obj, auto_window=auto_window)
 			image_obj.label = f"{obj.label}_projection"
+			image_obj.source_virtual_xray_label = str(obj.label)
 			AP.mainWin.dock["workspace"].refreshAll()
 			self._refresh_image_viewers(image_obj)
 			return
 
-		image_obj = Image()
-		image_obj.setImage(qimage)
-		image_obj.label = f"{obj.label}_projection"
+		image_obj = DetectorImage()
+		image_obj.sync_from_virtual_xray(obj, auto_window=auto_window)
 		obj.last_projection_image = image_obj
 		AP.addObject(image_obj)
 		self._refresh_image_viewers(image_obj)
@@ -1534,88 +1499,6 @@ class PropVirtualXRay(PropWidget):
 		if image_obj.parent is not None:
 			return True
 		return any(item is image_obj for item in AP.mainWin.workspace.m_data)
-
-	def _paint_projected_overlays(self, qimage, obj):
-		"""Paint generic projected overlay primitives on the final display image."""
-		if qimage is None or not bool(getattr(obj, "presentation_overlay_annotations", False)):
-			return
-
-		annotation_set = getattr(obj, "last_projected_annotations", None)
-		if annotation_set is None or not getattr(annotation_set, "items", None):
-			return
-
-		painter = QPainter(qimage)
-		try:
-			painter.setRenderHint(QPainter.Antialiasing, True)
-			painter.setRenderHint(QPainter.TextAntialiasing, True)
-			for item in annotation_set.items:
-				if not item.visible:
-					continue
-				self._paint_overlay_item(painter, qimage, obj, item)
-		finally:
-			painter.end()
-
-	def _paint_overlay_item(self, painter, qimage, obj, item):
-		"""Paint one generic overlay item and its optional label."""
-		if isinstance(item, XRayOverlayCross):
-			self._paint_overlay_cross(painter, qimage, item)
-			self._paint_overlay_label(painter, qimage, obj, item, item.pixel_uv, item.style.marker_size_px if item.style else 6)
-			return
-		if isinstance(item, XRayOverlayPolyline):
-			self._paint_overlay_polyline(painter, qimage, item)
-			anchor_uv = item.pixel_uvs[0] if item.pixel_uvs else None
-			self._paint_overlay_label(painter, qimage, obj, item, anchor_uv, item.style.marker_size_px if item.style else 6)
-
-	def _paint_overlay_cross(self, painter, qimage, item: XRayOverlayCross):
-		"""Paint one cross overlay item on the projection image."""
-		if item.pixel_uv is None or not item.in_bounds:
-			return
-		style = item.style
-		color = QColor(*(style.color_rgba if style is not None else (255, 0, 0, 255)))
-		size_px = max(1, int(style.marker_size_px if style is not None else 6))
-		line_width_px = max(1, int(style.line_width_px if style is not None else 1))
-		x_coord = int(round(item.pixel_uv[0]))
-		y_coord = qimage.height() - 1 - int(round(item.pixel_uv[1]))
-		painter.setPen(QPen(color, line_width_px))
-		painter.drawLine(x_coord - size_px, y_coord, x_coord + size_px, y_coord)
-		painter.drawLine(x_coord, y_coord - size_px, x_coord, y_coord + size_px)
-
-	def _paint_overlay_polyline(self, painter, qimage, item: XRayOverlayPolyline):
-		"""Paint one detector-space polyline overlay."""
-		if not item.pixel_uvs:
-			return
-		style = item.style
-		color = QColor(*(style.color_rgba if style is not None else (255, 0, 0, 255)))
-		line_width_px = max(1, int(style.line_width_px if style is not None else 1))
-		painter.setPen(QPen(color, line_width_px))
-		points_xy = [
-			(int(round(pixel_uv[0])), qimage.height() - 1 - int(round(pixel_uv[1])))
-			for pixel_uv in item.pixel_uvs
-		]
-		for point_a, point_b in zip(points_xy, points_xy[1:]):
-			painter.drawLine(point_a[0], point_a[1], point_b[0], point_b[1])
-		if item.closed and len(points_xy) > 2:
-			painter.drawLine(points_xy[-1][0], points_xy[-1][1], points_xy[0][0], points_xy[0][1])
-
-	def _paint_overlay_label(self, painter, qimage, obj, item, anchor_uv, marker_size_px):
-		"""Paint one optional overlay label next to the supplied anchor point."""
-		if not bool(getattr(obj, "presentation_overlay_labels", False)):
-			return
-		if anchor_uv is None or not item.in_bounds:
-			return
-		label_text = str(getattr(item, "label", "")).strip()
-		if not label_text:
-			return
-		style = getattr(item, "style", None)
-		color_rgba = style.color_rgba if style is not None else (255, 0, 0, 255)
-		text_color = QColor(*color_rgba)
-		x_coord = int(round(anchor_uv[0])) + max(4, int(marker_size_px)) + 2
-		y_coord = qimage.height() - 1 - int(round(anchor_uv[1])) - 4
-		painter.setPen(QPen(QColor(0, 0, 0, 220)))
-		for dx_offset, dy_offset in ((-1, 0), (1, 0), (0, -1), (0, 1)):
-			painter.drawText(x_coord + dx_offset, y_coord + dy_offset, label_text)
-		painter.setPen(QPen(text_color))
-		painter.drawText(x_coord, y_coord, label_text)
 
 	def _freeze_gl_viewers(self):
 		"""Temporarily disable GL viewer updates while image objects are inserted into the workspace."""
@@ -1635,6 +1518,41 @@ class PropVirtualXRay(PropWidget):
 
 		AP.updateProperties()
 
+	@pyqtSlot()
+	def on_open_detector_image(self):
+		"""Open the current detector image in a dedicated 2D viewer window."""
+		obj = self.obj_ref()
+		if obj is None:
+			return
+		image_obj = getattr(obj, "last_projection_image", None)
+		if not isinstance(image_obj, DetectorImage):
+			QMessageBox.information(self, "Detector Image", "No detector image is available yet.")
+			return
+		child = DetectorImageViewerChild(image_obj, AP.mainWin.mdiArea)
+		child.setMinimumSize(400, 300)
+		sub_window = AP.mainWin.mdiArea.addSubWindow(child)
+		sub_window.setWindowTitle(f"Detector Image: {image_obj.label}")
+		sub_window.showNormal()
+		sub_window.update()
+
+	def _selected_cache_stage(self):
+		"""Return the currently selected cache stage identifier."""
+		stage = self.cacheStageCombo.currentData()
+		return "raw" if stage is None else str(stage)
+
+	def _selected_cache_format(self):
+		"""Return the currently selected cache export file suffix."""
+		file_format = self.cacheFormatCombo.currentData()
+		return ".npy" if file_format is None else str(file_format)
+
+	def _cache_stage_label(self, stage):
+		"""Return a user-facing label for one cache stage identifier."""
+		return "line integral" if str(stage).lower() in {"line", "line_integral", "integral"} else "raw detector"
+
+	def _cache_dialog_filter(self):
+		"""Return one file-dialog filter for supported projection cache formats."""
+		return "Projection cache (*.npz *.npy *.txt *.csv *.tsv);;Projection package (*.npz);;NumPy (*.npy);;Text (*.txt);;CSV (*.csv);;TSV (*.tsv)"
+
 	def on_run_simulation(self):
 		"""Run one X-ray projection, cache the raw result and insert the display image into the workspace."""
 		obj = self.obj_ref()
@@ -1645,8 +1563,8 @@ class PropVirtualXRay(PropWidget):
 		self.progressBar.setVisible(True)
 		self.runSimulationButton.setEnabled(False)
 
-		# Zamroź viewery GL przed processEvents — renderowanie Image przez glTexImage2D
-		# poza normalnym cyklem paintGL powoduje crash przy drugiej symulacji.
+		# Zamroź viewery GL przed processEvents, żeby uniknąć odświeżania sceny
+		# podczas blokującego przebiegu symulacji.
 		gl_viewers = self._freeze_gl_viewers()
 
 		QApplication.processEvents()  # odmaluj pasek przed startem blokującego obliczenia
@@ -1660,15 +1578,17 @@ class PropVirtualXRay(PropWidget):
 		try:
 			try:
 				_, stats = obj.project_and_cache(return_stats=True, progress_callback=_on_progress)
-				display_image = obj.apply_presentation()
 			except Exception as exc:
 				QMessageBox.critical(self, "Simulation error", str(exc))
 				return
-			self._display_image_array(obj, display_image)
+			self._display_image_array(obj, auto_window=True)
 			self.updateDisplayButton.setEnabled(True)
+			self.openDetectorImageButton.setEnabled(isinstance(getattr(obj, "last_projection_image", None), DetectorImage))
+			self.exportProjectionButton.setEnabled(True)
+			self.exportSourcesButton.setEnabled(bool(getattr(obj, "last_source_projections", [])))
 			projected_annotations = getattr(getattr(obj, "last_projected_annotations", None), "items", [])
 			projected_on_detector = len([item for item in projected_annotations if item.in_bounds])
-			self.renderInfoLabel.setText(
+			self._set_render_info_text(
 				f"{stats.elapsed_seconds:.2f}s, traced={stats.traced_pixels}, "
 				f"avgS={stats.average_samples_per_traced_pixel:.1f}, ann={projected_on_detector}"
 			)
@@ -1696,16 +1616,112 @@ class PropVirtualXRay(PropWidget):
 		QApplication.setOverrideCursor(Qt.WaitCursor)
 		try:
 			try:
-				display_image = obj.apply_presentation()
+				if obj.last_raw_projection is None:
+					return
 			except Exception as exc:
 				QMessageBox.critical(self, "Update display error", str(exc))
 				return
-			if display_image is None:
-				return
-			self._display_image_array(obj, display_image)
+			self._display_image_array(obj, auto_window=False)
 		finally:
 			QApplication.restoreOverrideCursor()
 			for viewer in gl_viewers:
 				viewer.setUpdatesEnabled(True)
 			self.updateDisplayButton.setEnabled(obj.last_raw_projection is not None)
+			self.openDetectorImageButton.setEnabled(isinstance(getattr(obj, "last_projection_image", None), DetectorImage))
+			self.exportProjectionButton.setEnabled(obj.last_raw_projection is not None or getattr(obj, "last_line_integral_projection", None) is not None)
+			self.exportSourcesButton.setEnabled(bool(getattr(obj, "last_source_projections", [])))
 			AP.updateAllViews()
+
+	@pyqtSlot()
+	def on_export_projection_requested(self):
+		"""Export the currently selected cached projection stage to a user-chosen file."""
+		obj = self.obj_ref()
+		if obj is None:
+			return
+		stage = self._selected_cache_stage()
+		default_suffix = self._selected_cache_format()
+		default_path = f"{obj.label}_{stage}{default_suffix}"
+		file_path, _selected_filter = QFileDialog.getSaveFileName(
+			self,
+			f"Export {self._cache_stage_label(stage)} projection",
+			default_path,
+			self._cache_dialog_filter(),
+		)
+		if not file_path:
+			return
+		try:
+			obj.export_cached_projection(file_path, stage=stage)
+		except Exception as exc:
+			QMessageBox.critical(self, "Projection export error", str(exc))
+			return
+		self._set_render_info_text(
+			f"{obj.info()}\nExported {self._cache_stage_label(stage)} projection to:\n{file_path}"
+		)
+
+	@pyqtSlot()
+	def on_import_projection_requested(self):
+		"""Import one cached projection file and refresh the displayed image."""
+		obj = self.obj_ref()
+		if obj is None:
+			return
+		stage = self._selected_cache_stage()
+		file_path, _selected_filter = QFileDialog.getOpenFileName(
+			self,
+			f"Import {self._cache_stage_label(stage)} projection",
+			"",
+			self._cache_dialog_filter(),
+		)
+		if not file_path:
+			return
+		gl_viewers = self._freeze_gl_viewers()
+		QApplication.setOverrideCursor(Qt.WaitCursor)
+		try:
+			try:
+				obj.import_cached_projection(file_path, stage=stage)
+			except Exception as exc:
+				QMessageBox.critical(self, "Projection import error", str(exc))
+				return
+			if obj.last_raw_projection is not None:
+				self._display_image_array(obj, auto_window=True)
+			self.updateDisplayButton.setEnabled(obj.last_raw_projection is not None)
+			self.openDetectorImageButton.setEnabled(isinstance(getattr(obj, "last_projection_image", None), DetectorImage))
+			self.exportProjectionButton.setEnabled(obj.last_raw_projection is not None or getattr(obj, "last_line_integral_projection", None) is not None)
+			self.exportSourcesButton.setEnabled(bool(getattr(obj, "last_source_projections", [])))
+			self._set_render_info_text(
+				f"{obj.info()}\nImported {self._cache_stage_label(stage)} projection from:\n{file_path}"
+			)
+		finally:
+			QApplication.restoreOverrideCursor()
+			for viewer in gl_viewers:
+				viewer.setUpdatesEnabled(True)
+			AP.updateAllViews()
+
+	@pyqtSlot()
+	def on_export_source_projections_requested(self):
+		"""Export cached per-source projection contributions into a chosen directory."""
+		obj = self.obj_ref()
+		if obj is None:
+			return
+		stage = self._selected_cache_stage()
+		if not getattr(obj, "last_source_projections", []):
+			QMessageBox.warning(self, "Per-source export", "No cached per-source projections are available.")
+			return
+		directory = QFileDialog.getExistingDirectory(
+			self,
+			f"Export {self._cache_stage_label(stage)} per-source projections",
+			"",
+		)
+		if not directory:
+			return
+		try:
+			exported_paths = obj.export_cached_source_projections(
+				directory,
+				stage=stage,
+				file_format=self._selected_cache_format(),
+			)
+		except Exception as exc:
+			QMessageBox.critical(self, "Per-source export error", str(exc))
+			return
+		self._set_render_info_text(
+			f"{obj.info()}\nExported {len(exported_paths)} per-source {self._cache_stage_label(stage)} projections to:\n{directory}"
+		)

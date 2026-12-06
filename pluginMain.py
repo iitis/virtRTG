@@ -14,7 +14,9 @@ from dpVision.gui.contextMenu import ContextMenu
 from dpVision.annotationPath import AnnotationPath
 from dpVision.annotationPoint import AnnotationPoint
 from .virtualXRay import VirtualXRay
+from .detectorImage import DetectorImage
 from .gui.propVirtualXRay import PropVirtualXRay
+from .gui.propDetectorImage import PropDetectorImage
 from .sceneFormat import load_virtual_xray_scene, register_atmdl_integration, unregister_atmdl_integration
 
 import numpy as np
@@ -27,6 +29,7 @@ class VirtualRTG(PluginInterface):
 		self.setup = None
 		self._context_menu_factory = self._create_virtual_xray_context_menu
 		AP.mainWin.dock["properties"].properties_map[Object]['VirtualXRay'] = PropVirtualXRay
+		AP.mainWin.dock["properties"].properties_map[Object]['DetectorImage'] = PropDetectorImage
 		ContextMenu.register_extra_menu_factory(self._context_menu_factory)
 		#AP.mainWin.dock["properties"].properties_map[BaseObject]['Graph'] = PropGraph
 
@@ -48,6 +51,8 @@ class VirtualRTG(PluginInterface):
 		unregister_atmdl_integration()
 		self.remove_menu()
 		ContextMenu.unregister_extra_menu_factory(self._context_menu_factory)
+		AP.mainWin.dock["properties"].properties_map[Object].pop('VirtualXRay', None)
+		AP.mainWin.dock["properties"].properties_map[Object].pop('DetectorImage', None)
 		if self.panel:
 			AP.mainWin.removeDockWidget(self.panel);    
 		print( "Bye bye")
@@ -63,6 +68,14 @@ class VirtualRTG(PluginInterface):
 		action = QAction("Create RTG", AP.mainWin)
 		self.menu.addAction(action)
 		action.triggered.connect(self.onAction_Create_RTG)
+
+		action = QAction("Import RTG", AP.mainWin)
+		self.menu.addAction(action)
+		action.triggered.connect(self.onAction_Import_RTG)
+
+		action = QAction("Import Projection", AP.mainWin)
+		self.menu.addAction(action)
+		action.triggered.connect(self.onAction_Import_Projection)
 
 		action = QAction("Create Demo", AP.mainWin)
 		self.menu.addAction(action)
@@ -109,19 +122,61 @@ class VirtualRTG(PluginInterface):
 	def onAction_Create_RTG(self):
 		print("Akcja menu: Create RTG")
 
-		if self.setup is None:
-			self.setup = VirtualXRay()
+		# if self.setup is None:
+		# 	self.setup = VirtualXRay()
 
-		if self.setup.parent is None and self.setup not in AP.mainWin.workspace.m_data:
-			AP.addObject(self.setup)
+		# if self.setup.parent is None and self.setup not in AP.mainWin.workspace.m_data:
+		# 	AP.addObject(self.setup)
 
-		self.setup.apply_geometry_preset("orthoralix_PA")
+		# self.setup.apply_geometry_preset("orthoralix_PA")
+		rtg = VirtualXRay()
+		AP.addObject(rtg)
+		rtg.apply_geometry_preset("orthoralix_PA")
+
+	def onAction_Import_RTG(self):
+		print("Akcja menu: Import RTG")
+
+		# if self.setup is None:
+		# 	self.setup = VirtualXRay()
+
+		# if self.setup.parent is None and self.setup not in AP.mainWin.workspace.m_data:
+		# 	AP.addObject(self.setup)
+
+		# self._context_import_virtual_xray_scene(self.setup)
+		
+		rtg = VirtualXRay()
+		AP.addObject(rtg)
+		self._context_import_virtual_xray_scene(rtg)
+
+	def onAction_Import_Projection(self):
+		print("Akcja menu: Import Projection")
+		obj = DetectorImage()
+
+		if obj is None:
+			return
+		path, _ = QFileDialog.getOpenFileName(
+			None,
+			"Import detector array",
+			"",
+			"Detector array (*.npz *.npy *.txt *.csv *.tsv);;Projection package (*.npz);;NumPy (*.npy);;Text (*.txt);;CSV (*.csv);;TSV (*.tsv)",
+		)
+		if not path:
+			return
+		try:
+			obj.import_array(path, auto_window=False)
+		except Exception as exc:
+			QMessageBox.critical(None, "Import detector array", str(exc))
+			return
+		AP.addObject(obj)
 
 
 	def onAction_Create_Demo(self):
 		print("Akcja menu: Create Demo")
 		
-		self.onAction_Create_RTG()
+		# self.onAction_Create_RTG()
+		rtg = VirtualXRay()
+		AP.addObject(rtg)
+		rtg.apply_geometry_preset("orthoralix_PA")
 
 		def on_success(skull):
 			if skull is None:
@@ -144,7 +199,8 @@ class VirtualRTG(PluginInterface):
 			skull_transform.rotate(-90, [1,0,0])
 			skull_transform.rotate(90, [0,1,0])
 			skull_transform.addChild(skull)
-			self.setup.addChild(skull_transform)
+			# self.setup.addChild(skull_transform)
+			rtg.addChild(skull_transform)
 
 			p = [-78.18, -74.30, -21.59]
 			s = [147.456, 147.456, 86.976]

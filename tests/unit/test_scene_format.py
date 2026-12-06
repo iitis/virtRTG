@@ -7,6 +7,8 @@ import json
 from pathlib import Path
 import xml.etree.ElementTree as ET
 
+import numpy as np
+
 from dpVision import Transform, Volumetric
 from dpVision.parser import Parser
 
@@ -82,8 +84,14 @@ def test_scene_export_can_be_loaded_back_into_virtual_xray(tmp_path):
 	"""Round-trip one simplified scene export into a fresh VirtualXRay object."""
 	virtual_xray = VirtualXRay()
 	virtual_xray.label = "vxray-roundtrip"
-	virtual_xray.presentation_mode = "film"
+	virtual_xray.set_detector_image_defaults({"mode": "film"})
 	virtual_xray.physics_source_energy_kev = 85.0
+	virtual_xray.physics_material_response_mode = "custom"
+	virtual_xray.physics_material_response_curve_points = [
+		(-1000.0, 0.0),
+		(0.0, 0.015),
+		(1000.0, 0.05),
+	]
 
 	transform = Transform()
 	transform.label = "source-transform"
@@ -111,8 +119,14 @@ def test_scene_export_can_be_loaded_back_into_virtual_xray(tmp_path):
 	imported = load_virtual_xray_scene(scene_path)
 
 	assert isinstance(imported, VirtualXRay)
-	assert imported.presentation_mode == "film"
+	assert imported.get_detector_image_defaults()["mode"] == "film"
 	assert imported.physics_source_energy_kev == 85.0
+	assert imported.physics_material_response_mode == "custom"
+	assert imported.physics_material_response_curve_points == [
+		(-1000.0, 0.0),
+		(0.0, 0.015),
+		(1000.0, 0.05),
+	]
 	assert len(imported.children()) == 1
 	imported_transform = imported.children()[0]
 	assert isinstance(imported_transform, Transform)
@@ -123,6 +137,9 @@ def test_scene_export_can_be_loaded_back_into_virtual_xray(tmp_path):
 	assert imported_config.enabled is True
 	assert imported_config.mode == "piecewise_soft_tissue"
 	assert imported_config.window_width == 600.0
+	assert imported.last_raw_projection is None
+	assert imported.last_line_integral_projection is None
+	assert imported.last_source_projections == []
 
 
 def test_scene_export_prefers_last_saved_source_path_over_original_dicom_series(tmp_path):
@@ -149,7 +166,7 @@ def test_scene_import_creates_safe_hidden_placeholder_for_missing_volume_files(t
 <virtRTGScene format="virtRTG-scene" version="1">
   <nodes>
     <node id="node-0000" parent="" class="VirtualXRay" label="vx" visible="1">
-      <virtRTG encoding="json">{"schema":"virtRTG-virtual-xray","version":1,"geometry":{},"source_defaults":{},"physics":{},"presentation":{}}</virtRTG>
+      <virtRTG encoding="json">{"schema":"virtRTG-virtual-xray","version":2,"geometry":{},"source_defaults":{},"physics":{},"detector_image_defaults":{}}</virtRTG>
     </node>
     <node id="node-0001" parent="node-0000" class="Volumetric" label="missing-ct" visible="1">
       <virtRTGSource encoding="json">{"schema":"virtRTG-source-config","version":1,"source_type":"volumetric","enabled":true,"material_response_config":{"enabled":false},"source_links":{"kind":"dicom_series","files":["Z:/does/not/exist/0001.dcm"]}}</virtRTGSource>
