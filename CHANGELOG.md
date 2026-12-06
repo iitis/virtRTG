@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.5.2
+
+- Added standalone rectangular collimation controls for field size, reference distance, horizontal and vertical beam steering, and beam roll.
+- Added explicit alignment of the beam frame to the detector, with zero-relative-angle reset.
+- Kept angle edits stable across repeated changes, projection, ordinary GUI refreshes, and properties-panel recreation; external geometry replacement and scene loading rebase the controls explicitly.
+- Preserved the effective rolled and steered beam frame in scenes while keeping relative angle controls session-only.
+- Manually verified standalone collimation controls, H/V steering, beam roll, and projection behavior.
+
+## 0.5.1
+
+- Added opt-in physical rectangular collimation for cone-beam projections, controlled by `VirtualXRay.physical_collimation_enabled`; directional beam geometry alone remains descriptive unless enabled.
+- Generated an acquisition-specific exposure mask from the independent directional beam frame and skip attenuation integration for rays outside the field.
+- Preserved unexposed-pixel primary-signal semantics through physics conversion, projection caching, DetectorImage presentation, and the active NPZ package workflow.
+- Persisted directional beam geometry and collimation mode in scene files, preserving compatibility with legacy scenes and NPZ packages without masks.
+- Kept parallel-beam projection unrestricted; enabled physical collimation in parallel mode is rejected explicitly.
+
+## 0.5.0
+
+- Added optional `RectangularBeamGeometry` to represent the tube-derived beam axis, rectangular field orientation, collimator width and height, and 1000 mm field reference distance.
+- Mapped beam positions and directions from browser station frame S into the `VirtualXRay` reference frame R using the accepted rigid-transform conventions.
+- Populated and validated beam geometry through the existing Device Adapter path, including rollback on failed geometry rebuilds.
+- Preserved protocol v1 and existing projection behavior; the beam geometry does not mask or suppress generated projection rays.
+
 ## 0.4.0
 
 - Added an optional browser Device Server, controlled from the virtRTG plugin menu and disabled by default.
