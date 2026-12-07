@@ -1,12 +1,34 @@
 # Changelog
 
+## 0.7.0
+
+- Changed the project license for this publication snapshot from MIT to Apache
+  License 2.0; retained the original MIT copyright and permission notice.
+
+- Applied simulator phantom poses to mesh and volumetric anatomy under the
+  uniquely selected `VirtualXRay`, using a dedicated transform frame that
+  preserves each anatomy branch's local transform.
+- Connected accepted protocol-v1 acquisition requests to local projection and
+  creation or in-place refresh of the associated `DetectorImage`.
+- Kept projection output local to the plugin; simulator generator values are
+  validated but are not yet applied to projection physics.
+- Disabled the extended source-to-detector helper line in the `VirtualXRay`
+  gizmo.
+- Manually checked phantom positioning and local acquisition in the GUI;
+  automated tests were not run for this version, and end-to-end integration
+  verification remains incomplete.
+- Browser-requested parallel projection is currently incompatible with the
+  automatically enabled physical collimation; use cone-beam acquisition.
+  The protocol acknowledgement does not report projection completion.
+
 ## 0.6.4
 
 - Integrated `XRayTube` as the N=1 cone-beam focal source and `XRayCollimator`
   as the owner of the vectorized ideal rectangular exposure mask.
 - Preserved geometry-only projector compatibility and existing projection
   results; all 79 internal reference arrays matched exactly. The reference
-  data used for this comparison are not distributed with this branch.
+  data used for the 0.6.2–0.6.4 comparisons are not distributed with this
+  publication snapshot.
 
 ## 0.6.3
 

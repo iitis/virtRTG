@@ -115,8 +115,9 @@ Po tym wspolnym etapie `DetectorImage` wykonuje jeszcze:
 6. Opcjonalna krzywa transferu `transfer_points_pct`.
 7. Opcjonalne `display_only_window_range`, czyli wyzerowanie pikseli poza
    oknem.
-8. Obciecie wyniku do `[0, 1]`.
-9. Przy renderze `QImage` dorysowanie overlayow i etykiet.
+8. Zastosowanie maski ekspozycji, jesli jest dostepna i ma zgodny rozmiar.
+9. Obciecie wyniku do `[0, 1]`.
+10. Przy renderze `QImage` dorysowanie overlayow i etykiet.
 
 ### 4.2. `digital`
 
@@ -265,6 +266,21 @@ na punktach procentowych. To pozwala:
 Jesli ta opcja jest aktywna, piksele spoza aktywnego okna sa zerowane po
 zastosowaniu mapowania tonalnego. To nie zmienia surowych danych, tylko
 koncowy obraz wyswietlany.
+
+### 6.3. Eksperymentalna fuzja ekspozycji
+
+W trybach `digital` i `film` opcjonalna fuzja laczy kilka wariantow
+prezentacji tej samej tablicy detektora. Dostepne sa profile `balanced`,
+`soft_tissue` i `bone_preserving` oraz regulacja sily efektu.
+Nie sa to niezalezne ekspozycje fizyczne ani pomiar HDR: operacja nie dodaje
+informacji do danych wejsciowych i nie zastepuje analizy surowego sygnalu.
+
+### 6.4. Maska ekspozycji
+
+Po krzywej transferu i opcjonalnej masce okna stosowana jest maska ekspozycji,
+jesli zostala zapisana z projekcja. Piksele poza fizycznym polem kolimacji
+sa zerowane w obrazie wyswietlanym, takze po odwroceniu jasnosci.
+Maska okna prezentacji i maska ekspozycji maja rozne znaczenie.
 
 ## 7. Overlaye i adnotacje
 
@@ -418,7 +434,8 @@ Jesli zapis odbywa sie do `.npz`, tworzony jest bogatszy pakiet
 - ustawienia prezentacji,
 - krzywa transferu,
 - overlaye,
-- fragment metadanych symulacji.
+- fragment metadanych symulacji,
+- maske ekspozycji, jesli jest dostepna.
 
 ### 11.2. `DetectorImage` jako warstwa robocza
 
@@ -452,7 +469,8 @@ Jego stan roboczy sluzy glownie do:
 W praktyce:
 
 - `ATMDL` sluzy do zapisu sceny i ustawien `VirtualXRay`,
-- `.vxrscene.xml` sluzy do pelniejszego zapisu poddrzewa pluginu,
+- `.vxrscene.xml` sluzy do zapisu poddrzewa pluginu i konfiguracji, ale
+  odwoluje sie do zewnetrznych plikow anatomii; nie zastepuje pelnego pakietu `.npz`,
 - `.npz` sluzy do wymiany obrazow detektora i pakietow projekcji.
 
 ## 13. Ograniczenia interpretacyjne

@@ -1,49 +1,60 @@
-# virtRTG test scaffold
+# virtRTG tests
 
-This directory contains a plugin-local `pytest` scaffold for the `xray/`
-backend. The goal is to keep backend validation close to the plugin so the same
-tests can move with `virtRTG` if it is later extracted into a standalone
-repository. The focus is on deterministic validation of the transformation-driven
-projection backend rather than GUI integration testing.
+The tests cover numerical projection behavior, data interchange and selected Qt/device integration paths. They are plugin-local but currently rely on pyDpVision's package structure and several host classes. A standalone clone is not sufficient.
 
-## Current contents
+## Running the suite
 
-- `conftest.py`
-  - shared import-path bootstrap and tiny deterministic fixtures,
-- `unit/test_geometry.py`
-  - lightweight geometry and clipping tests,
-- `unit/test_physics_model.py`
-  - scalar preprocessing and detector-response tests,
-- `unit/test_presentation.py`
-  - presentation-layer normalization tests,
-- `unit/test_overlay_and_helpers.py`
-  - detector overlay projection, annotation metadata and transform helpers,
-- `unit/test_projection_additional.py`
-  - quality profiles, physics-model branches and lightweight scene/projector flow,
-- `unit/test_source_helpers.py`
-  - projection export normalization plus triangle/BVH helper coverage,
-- `unit/test_source_skeleton.py`
-  - planned source-backend tests kept as an explicit scaffold.
+Use a compatible pyDpVision checkout with this plugin at `plugins/virtRTG`. From the host root, in the same Python environment used to launch the application:
 
-## Recommended next tests
+```sh
+python -m pip install -r plugins/virtRTG/requirements.txt
+python -m pip install pytest
+python -m pytest plugins/virtRTG/tests -q
+```
 
-1. Add a tiny synthetic `Volumetric` stub or fixture and cover:
-   - `sample_scalar_world()`,
-   - `sample_attenuation_world()`,
-   - `_siddon_integral_vectorized()`.
-2. Add one tiny synthetic `Mesh` fixture and cover:
-   - `_ray_triangle_hit_distances()`,
-   - `_rays_single_triangle_hit_distances()`,
-   - BVH traversal parity against the direct variant.
-3. Add one end-to-end backend test that builds:
-   - `XRayProjectionGeometry`,
-   - `XRayPhysicsModel`,
-   - one synthetic source,
-   - `XRayScene.project()`.
+The host dependencies must also be installed. For a headless environment, try the Qt offscreen platform before starting pytest:
 
-## Notes
+```powershell
+$env:QT_QPA_PLATFORM = "offscreen"
+python -m pytest plugins/virtRTG/tests -q
+```
 
-- The current scaffold intentionally avoids Qt GUI and OpenGL rendering and
-focuses on deterministic backend behaviour.
-- The skipped skeleton file marks the highest-value next steps without making
-  the suite fail before source fixtures are ready.
+On Linux/macOS, the equivalent is:
+
+```sh
+QT_QPA_PLATFORM=offscreen python -m pytest plugins/virtRTG/tests -q
+```
+
+Some device tests open local loopback sockets on temporary ports. An environment that disallows local listeners cannot run those tests normally. Offscreen Qt does not establish that the real OpenGL viewer works.
+
+## Coverage
+
+| Tests | Focus |
+| --- | --- |
+| `test_geometry.py`, `test_physics_model.py` | Geometry, clipping, scalar preprocessing and simplified physics |
+| `test_projection_additional.py` | Projection and capture, quality, per-source diagnostics, masks, motion, detector packages and presentation |
+| `test_source_helpers.py` | Export normalization, ray–triangle intersections and BVH consistency |
+| `test_presentation.py`, `test_overlay_and_helpers.py` | Display transforms, annotations and helper functions |
+| `test_xray_components.py`, `test_xray_transport.py` | Tube, collimator and transport component contracts |
+| `test_collimation_controls.py` | Beam alignment, roll/steering, exposure masks, Qt controls and scene persistence |
+| `test_scene_format.py`, `test_atmdl_integration.py` | Scene serialization, host parser registration, and round trips |
+| `device_link/` | Protocol validation, coordinate mapping, WebSocket lifecycle and selected Qt bridge behavior |
+
+For a focused check:
+
+```sh
+python -m pytest plugins/virtRTG/tests/unit/device_link -q
+python -m pytest plugins/virtRTG/tests/unit/test_projection_additional.py -q
+```
+
+The deliberately skipped `test_source_skeleton.py` contains placeholders for future source-specific tests; a skip is not proof of correctness.
+
+## Verification scope
+
+The historical 0.6.x comparison with 79 frozen internal reference arrays is documented in the changelog. Those reference files and the original comparison harness are not distributed in this publication snapshot. The included unit tests are a separate set of checks.
+
+The 0.7.0 device-driven acquisition was checked manually, without a new automated test run. Existing device tests do not establish end-to-end acquisition correctness for this version.
+
+Recommended desktop checks include creating a small anatomical scene, comparing repeated cone and parallel projections with collimation disabled where appropriate, checking rectangular masks and steering, exporting and reimporting a projection package, and verifying scene reload with source files present. For browser integration, check pose updates, cone-beam acquisition, selection errors, and server shutdown. The browser does not receive image data in this version.
+
+No test result in this document is a claim of clinical or radiometric validation.

@@ -1,262 +1,105 @@
 # virtRTG
 
-`virtRTG` is a `pyDpVision` plugin for transformation-driven generation of
-comparable synthetic projection images from multimodal anatomical scenes.
-
-The plugin enables projection imaging from independently transformable
-volumetric and surface-based objects represented within a common scene
-hierarchy. It is intended primarily for research, prototyping, and technical
-experimentation involving VirtualRTG generation, anatomical motion analysis,
-and comparable projection imaging scenarios.
-
-## Related publication
-
-The methodological foundations of virtRTG are described in the manuscript:
-
-Pojda D., Domino K., Tarnawski M., Tomaka A.A.
-_"Transformation-driven generation of comparable projection images from multimodal anatomical scenes"_
-
-currently under peer-review.
-
-A DOI and full citation will be added after publication.
-
-
-## Status
-
-The plugin is usable as an experimental RTG workflow inside `pyDpVision`, but it
-should not be treated as a clinical, regulatory, or production-grade radiography
-simulator.
-
-What is already strong:
-
-- flexible detector and source geometry,
-- support for cone-beam and parallel-beam projection,
-- hybrid scene handling for volumes and meshes,
-- multiple presentation modes for the final image,
-- plugin-local numeric tests for key backend components,
-- explicit attribution notes for major algorithmic references.
-
-What is still evolving:
-
-- the physics model is simplified and partly heuristic,
-- some mesh backends are still exploratory,
-- GUI and OpenGL paths are not the main target of automated testing,
-- standalone packaging outside `pyDpVision` has not been completed yet.
+virtRTG is a Python plugin for [pyDpVision](https://github.com/pojdulos/pyDpVision) that generates synthetic X-ray projection images from transformation-aware anatomical scenes. It is intended for research, methodological experiments, and simulation-based education, not clinical diagnosis or calibrated radiographic exposure prediction.
 
 ## Concept
 
-Unlike conventional DRR pipelines that typically operate on a fixed volumetric
-dataset, virtRTG treats projection generation as an observation process applied
-to a transformation-aware scene.
+A single scene may combine CT/CBCT volumes, segmented structures, surface meshes, dental scans, landmarks, and motion objects. Geometry and anatomy are independently transformable. Projection images can therefore be generated for alternative anatomical configurations under the same imaging geometry without first resampling all data into a single volume.
 
-A scene may contain:
+## Capabilities
 
-- CT or CBCT volumes,
-- segmented anatomical structures,
-- surface meshes,
-- dental scans,
-- treatment-related objects,
-- anatomical landmarks and trajectories.
+- Cone-beam and parallel-beam geometry, configurable detector dimensions and pixel spacing, depth clipping, quality profiles, and geometry presets.
+- Volumetric sampling and Siddon-style voxel traversal; analytic ray–triangle and experimental detector-space mesh backends.
+- Configurable scalar-to-attenuation mapping, primary line integrals and simplified Beer–Lambert intensity conversion; optional material response and distance-related terms.
+- Independent rectangular beam orientation and field size, steering and roll; optional physical collimation for cone-beam projections.
+- Transformation-aware source discovery, motion-frame selection, per-source projection diagnostics, and projected landmarks and annotations.
+- Separate `DetectorImage` workspace objects with raw, digital, and film-like presentation modes, windowing, transfer curves, optional local contrast enhancement, and experimental exposure fusion.
+- Scene import/export, ATMDL integration, numeric projection packages, and local WebSocket device integration.
 
-All scene entities may remain independently transformable and are propagated
-directly into projection space through explicit transformations during image
-generation.
+## Installation
 
-This design allows generation of multiple directly comparable projection images
-from alternative anatomical configurations while preserving identical imaging
-conditions.
+This version is a host plugin, not a standalone application or pip-installable distribution. Use a compatible pyDpVision checkout. From its root, place this repository in `plugins/virtRTG` (preserve the directory name and capitalization), for example:
 
-## Features
+```sh
+git clone https://github.com/iitis/virtRTG.git plugins/virtRTG
+python -m pip install -r plugins/virtRTG/requirements.txt
+```
 
-### Projection geometry
+If that directory already exists, use the existing plugin checkout instead of cloning over it. Install the host's own dependencies first and use its Python environment. The plugin requirements include NumPy, SciPy, OpenCV, pydicom, PyOpenGL, PyQt5 and websockets. A minimum compatible host revision has not been established for this snapshot; use a host providing the required scene objects, parser extensions and plugin interfaces.
 
-- detector geometry built from center, normal, and up vectors,
-- configurable detector resolution and pixel pitch,
-- cone-beam and parallel-beam projection modes,
-- optional depth-window clipping,
-- reusable quality profiles for draft and higher-quality runs,
-- JSON-based geometry presets.
+Start the host from its root:
 
-### Source models
-
-- volumetric X-ray source with interpolated sampling,
-- optional Siddon-style exact voxel traversal for volume integration,
-- mesh X-ray source with analytic ray-triangle intersection,
-- projected mesh intersection backend for detector-space experiments,
-- per-source scaling and attenuation controls.
-
-### Physics and presentation
-
-- CT-like scalar-to-attenuation mapping,
-- Beer-Lambert style intensity conversion,
-- optional heuristic energy and distance falloff terms,
-- raw, digital radiography, and film-like presentation models,
-- robust percentile normalization, contrast, gamma, inversion, and windowing.
-
-### Transformation-aware workflows
-
-- independently transformable anatomical objects,
-- projection generation from multimodal scene hierarchies,
-- support for alternative anatomical configurations,
-- motion-dependent projection scenarios,
-- mandibular-motion and TMJ-oriented experimentation,
-- propagation of landmarks and annotations into projection space.
-
-### Workflow integration
-
-- `VirtualXRay` scene object integrated into the `pyDpVision` object tree,
-- Qt property panel for interactive setup and simulation,
-- projected annotation overlays,
-- PNG, TIFF, and DICOM export helpers,
-- synthetic demos and benchmark helpers.
-
-## How it is used
-
-Within `pyDpVision`, a typical workflow looks like this:
-
-1. Load or create one or more `Volumetric` or `Mesh` objects.
-2. Create a `VirtualXRay` object from the plugin menu.
-3. Choose a preset or define detector/source geometry manually.
-4. Tune sampling, source handling, physics, and presentation parameters.
-5. Run the projection.
-6. Inspect the result in the workspace or export it to file.
-
-In practice, the central user-facing object is `VirtualXRay`, while the heavy
-computation lives in the backend modules under `xray/`.
-
-## Quick start inside pyDpVision
-
-The plugin is loaded by the host application during startup.
-
-Run the application from the project root:
-
-```powershell
+```sh
 python main.py
 ```
 
-Then, inside the application:
+Load virtRTG using the host's plugin mechanism if it is not already loaded.
 
-1. Open or import scene data.
-2. Go to the plugin menu and create a new RTG object.
-3. Select the created `VirtualXRay` object in the workspace.
-4. Use the property panel to configure geometry and run the simulation.
+## Typical workflow
 
-## Architecture overview
+1. Load a volume or mesh and create a projection object with **Create RTG** in the virtRTG plugin menu.
+2. Arrange anatomical objects under the `VirtualXRay` subtree, with transforms as needed.
+3. Select `VirtualXRay` and configure the detector, source geometry, projection mode, sampling, physics and optional collimation.
+4. Choose **Run simulation**. The resulting `DetectorImage` is created or refreshed in the workspace.
+5. Select the image or use **Open detector** to inspect it. Adjust presentation without repeating the attenuation integration.
+6. Export numerical data for quantitative analysis or use **Save PNG** to save the displayed image.
 
-The plugin is split into a small number of responsibility layers.
+For comparable experiments, retain the geometry, material mapping, projection mode, sampling settings and anatomical transforms. Use numerical line-integral or detector-signal data rather than independently windowed display images when comparing values.
 
-### Integration layer
+## Saving and exchanging data
 
-- `pluginMain.py`
-  - plugin registration, menu integration, property-panel hookup,
-- `virtualXRay.py`
-  - scene-tree object coordinating geometry, source discovery, backend
-    configuration, caching, and visual integration with the host scene.
+| Format | Purpose and limitations |
+| --- | --- |
+| `.vxrscene.xml` | Plugin scene description: geometry, supported subtree objects and configuration. Anatomical source data are referenced by file links, not embedded; keep the referenced files available. |
+| ATMDL | Host scene integration for `VirtualXRay` and its settings. Standalone `DetectorImage` objects are intentionally skipped by this exporter. |
+| `.npz` | Detector projection package, including available composited and per-source layers, presentation settings, annotations and exposure mask. |
+| `.npy`, `.txt`, `.csv`, `.tsv` | Individual numeric 2D arrays. These do not replace the richer projection package or scene description. |
+| PNG | Display image with presentation applied, not the original floating-point signal. |
 
-### GUI layer
+Use **Import RTG** for a plugin scene description and **Import Projection** for an existing detector array or package. Scene export/import is also available from the `VirtualXRay` context menu.
 
-- `gui/propVirtualXRay.py`
-  - interactive Qt property panel for configuring and running the RTG workflow.
+## Browser device integration
 
-### Backend layer
+The optional **Start Device Server** action starts a local WebSocket listener at `ws://127.0.0.1:8765`. It is disabled by default. A compatible client using protocol `virtualrtg.device` version 1 can update source, detector, beam and phantom geometry and request an acquisition.
 
-- `xray/xrayProjection.py`
-  - geometry, clipping, physics, projector logic, scene-level projection API,
-- `xray/xraySource.py`
-  - volumetric and mesh source backends,
-- `xray/xrayPresentation.py`
-  - final image presentation models,
-- `xray/xrayAnnotationOverlay.py`
-  - annotation projection and 2D overlay primitives,
-- `xray/xrayHelpers.py`
-  - shared transform and math helpers.
+Exactly one `VirtualXRay` must be selected. The working acquisition path is cone-beam projection; the result remains in pyDpVision. An accepted protocol response acknowledges a request, not completion of a projection. Browser-requested parallel projection is currently incompatible with the automatically enabled physical collimation. Generator settings are validated but do not alter the projection physics; table pose is not applied. The service is intended for local, trusted use, without authentication or multi-user scene isolation.
 
-### Support files
+Use **Stop Device Server** to close the listener. See [architecture and device integration](docs/ARCHITECTURE.md) for details.
 
-- `presets/xray_geometry_presets.json`
-  - editable geometry presets,
-- `docs/THIRD_PARTY_ATTRIBUTION.md`
-  - algorithmic attribution notes,
-- `benchmark.py`
-  - demo data generation and performance helpers.
+## Architecture
 
-## Repository layout
+| Module | Responsibility |
+| --- | --- |
+| `pluginMain.py` | Host lifecycle, menus, workspace integration and scene actions |
+| `virtualXRay.py` | Acquisition configuration, scene traversal, transforms, projection orchestration and cache |
+| `xray/xrayProjection.py` | Geometry, rays, clipping, simplified physics conversion, projector and capture |
+| `xray/xrayComponents.py` | Point focal source and ideal rectangular collimator |
+| `xray/xrayTransport.py`, `xray/xraySource.py` | Primary attenuation transport and volume/mesh integration |
+| `xray/xrayDetector.py` | Ideal identity detector response for total intensity output |
+| `detectorImage.py`, `xray/xrayPresentation.py` | Detector data, presentation, layers and image packages |
+| `xray/xrayAnnotationOverlay.py`, `gui/` | Projected annotations, property panels and detector viewer |
+| `sceneFormat.py` | Plugin XML and ATMDL serialization |
+| `device_link/` | Protocol validation, coordinate mapping, WebSocket server and Qt bridge |
 
-```text
-plugins/virtRTG/
-  pluginMain.py
-  virtualXRay.py
-  benchmark.py
-  gui/
-    propVirtualXRay.py
-  xray/
-    xrayProjection.py
-    xraySource.py
-    xrayPresentation.py
-    xrayAnnotationOverlay.py
-    xrayHelpers.py
-  presets/
-    xray_geometry_presets.json
-  docs/
-    THIRD_PARTY_ATTRIBUTION.md
-  tests/
-    README.md
-```
+See [architecture](docs/ARCHITECTURE.md), [presentation-layer documentation (Polish)](docs/PRESENTATION_LAYER_PL.md) and [algorithmic attribution](docs/THIRD_PARTY_ATTRIBUTION.md).
 
-## Tests
+## Testing and scientific limitations
 
-The plugin has a local `pytest` scaffold in `tests/`, focused on the pure numeric
-backend under `xray/`.
+The repository includes numerical regression tests, scene and projection-package round trips, Qt property-panel checks, and device-link tests. Run them in a compatible host checkout as described in [tests/README.md](tests/README.md). Synthetic demos and performance helpers are in `benchmark.py`.
 
-Currently covered:
+This snapshot represents version 0.7.0. The earlier refactoring was checked against internal numerical references, but the latest device-driven acquisition was manually checked only; automated verification of the full browser-to-plugin path remains incomplete. See [CHANGELOG.md](CHANGELOG.md).
 
-- geometry helpers,
-- clipping helpers,
-- scalar preprocessing and physics response,
-- presentation models,
-- additional backend-oriented helper coverage as the suite grows.
+The model is deliberately simplified: it does not provide calibrated photon counts, realistic focal-spot blur, scatter or detector noise. Material mappings and some mesh backends are experimental. Film-like presentation and exposure fusion are visualization operations, not additional physical exposures. No clinical validation is claimed.
 
-Current test philosophy:
+## Related research
 
-- prioritize deterministic numeric behavior,
-- avoid coupling basic unit tests to Qt and OpenGL,
-- keep backend tests close to the plugin so they can move with it if it becomes
-  a standalone repository.
+Pojda D., Domino K., Tarnawski M., Tomaka A.A.  
+*Transformation-driven generation of comparable projection images from multimodal anatomical scenes.*
 
-See [tests/README.md](tests/README.md)
-for details on the current scaffold and next planned cases.
+The manuscript describes the methodological foundations of the plugin. A formal bibliographic reference can be added when available.
 
-## Limitations
+## License
 
-This plugin is intended as a methodological and experimental environment rather
-than a physically faithful radiographic simulator.
+This version is distributed under the [Apache License, Version 2.0](LICENSE) (SPDX: `Apache-2.0`). See [NOTICE](NOTICE) for copyright and licensing history and [third-party attribution](docs/THIRD_PARTY_ATTRIBUTION.md) for algorithmic references.
 
-- The attenuation model is simplified and should be treated as approximate.
-- Material-response modes are useful for experimentation, not validated imaging physics.
-- Presentation models are image-generation layers, not calibrated detector models.
-- Some advanced mesh workflows remain sensitive to source topology and scene setup.
-- Host-side integration still assumes the `pyDpVision` application lifecycle.
-
-## Documentation
-
-- attribution and algorithm notes:
-  [docs/THIRD_PARTY_ATTRIBUTION.md](docs/THIRD_PARTY_ATTRIBUTION.md)
-- detailed Polish documentation of the presentation layer:
-  [docs/PRESENTATION_LAYER_PL.md](docs/PRESENTATION_LAYER_PL.md)
-- test scaffold notes:
-  [tests/README.md](tests/README.md)
-
-## Roadmap
-
-Reasonable next steps for the plugin itself:
-
-- strengthen source-backend tests with synthetic `Volumetric` and `Mesh` fixtures
-- add more lightweight end-to-end backend projection tests
-- reduce host-specific assumptions around plugin loading and global state
-- document a backend-only usage path outside the GUI
-- separate experimental backends more clearly from the default workflow
-- improve standalone readiness if the plugin is moved into its own repository
-- investigate GPU acceleration backends
-- support richer transformation-driven motion scenarios
-- extend physical modelling with optional scattering and detector effects
-- improve standalone reproducibility outside pyDpVision
+Previously distributed MIT-licensed versions remain available under their original terms. The [original MIT notice and license](docs/LEGACY_MIT_LICENSE.txt) are retained for historical code and applicable prior permissions. External dependencies retain their own licenses.

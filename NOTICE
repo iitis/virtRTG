@@ -1,0 +1,15 @@
+virtRTG
+
+Copyright (c) 2026 IITiS PAN
+
+This publication snapshot is distributed under the Apache License, Version 2.0.
+See LICENSE for the complete license text.
+
+Earlier versions were distributed under the MIT License. The original
+copyright and permission notice is retained in docs/LEGACY_MIT_LICENSE.txt.
+This change does not revoke permissions granted for earlier MIT-licensed
+versions or alter applicable third-party license terms.
+
+Scientific and algorithmic acknowledgements are documented in
+docs/THIRD_PARTY_ATTRIBUTION.md. External dependencies are subject to
+their respective licenses.
