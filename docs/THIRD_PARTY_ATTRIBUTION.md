@@ -136,9 +136,11 @@ including:
 * PyDICOM
 * PyQt5
 * PyOpenGL
+* websockets
 
 Users redistributing the software should consult the corresponding licenses of
-these dependencies.
+these dependencies. The project's Apache-2.0 license does not replace them.
+See [NOTICE](../NOTICE) for project copyright and earlier MIT licensing.
 
 ## Disclaimer
 

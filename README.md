@@ -10,6 +10,7 @@ A single scene may combine CT/CBCT volumes, segmented structures, surface meshes
 
 - Cone-beam and parallel-beam geometry, configurable detector dimensions and pixel spacing, depth clipping, quality profiles, and geometry presets.
 - Volumetric sampling and Siddon-style voxel traversal; analytic ray–triangle and experimental detector-space mesh backends.
+- Native `int16`, `uint16` and `float32` voxel storage shared with the host without an additional full-volume adapter copy. Other dtypes retain the float32 conversion path; inactive preprocessing avoids full-volume statistics estimation.
 - Configurable scalar-to-attenuation mapping, primary line integrals and simplified Beer–Lambert intensity conversion; optional material response and distance-related terms.
 - Independent rectangular beam orientation and field size, steering and roll; optional physical collimation for cone-beam projections.
 - Transformation-aware source discovery, motion-frame selection, per-source projection diagnostics, and projected landmarks and annotations.
@@ -43,6 +44,8 @@ Load virtRTG using the host's plugin mechanism if it is not already loaded.
 4. Choose **Run simulation**. The resulting `DetectorImage` is created or refreshed in the workspace.
 5. Select the image or use **Open detector** to inspect it. Adjust presentation without repeating the attenuation integration.
 6. Export numerical data for quantitative analysis or use **Save PNG** to save the displayed image.
+
+Keep source voxel data, geometry, metadata and projection parameters stable during each projection. They may change between projections; newly built adapters use the current data and configuration.
 
 For comparable experiments, retain the geometry, material mapping, projection mode, sampling settings and anatomical transforms. Use numerical line-integral or detector-signal data rather than independently windowed display images when comparing values.
 
@@ -87,7 +90,7 @@ See [architecture](docs/ARCHITECTURE.md), [presentation-layer documentation (Pol
 
 The repository includes numerical regression tests, scene and projection-package round trips, Qt property-panel checks, and device-link tests. Run them in a compatible host checkout as described in [tests/README.md](tests/README.md). Synthetic demos and performance helpers are in `benchmark.py`.
 
-This snapshot represents version 0.7.0. The earlier refactoring was checked against internal numerical references, but the latest device-driven acquisition was manually checked only; automated verification of the full browser-to-plugin path remains incomplete. See [CHANGELOG.md](CHANGELOG.md).
+This snapshot represents version 0.10.0. The volumetric preparation and storage changes were checked with numerical regression and synthetic performance measurements. The earlier device-driven acquisition (0.7.0) was manually checked only; automated verification of the full browser-to-plugin path remains incomplete. See [CHANGELOG.md](CHANGELOG.md).
 
 The model is deliberately simplified: it does not provide calibrated photon counts, realistic focal-spot blur, scatter or detector noise. Material mappings and some mesh backends are experimental. Film-like presentation and exposure fusion are visualization operations, not additional physical exposures. No clinical validation is claimed.
 
@@ -100,6 +103,6 @@ The manuscript describes the methodological foundations of the plugin. A formal 
 
 ## License
 
-This version is distributed under the [Apache License, Version 2.0](LICENSE) (SPDX: `Apache-2.0`). See [NOTICE](NOTICE) for copyright and licensing history and [third-party attribution](docs/THIRD_PARTY_ATTRIBUTION.md) for algorithmic references.
+Version 0.7.0 and later are distributed under the [Apache License, Version 2.0](LICENSE) (SPDX: `Apache-2.0`). See [NOTICE](NOTICE) for copyright and licensing history and [third-party attribution](docs/THIRD_PARTY_ATTRIBUTION.md) for algorithmic references.
 
 Previously distributed MIT-licensed versions remain available under their original terms. The [original MIT notice and license](docs/LEGACY_MIT_LICENSE.txt) are retained for historical code and applicable prior permissions. External dependencies retain their own licenses.

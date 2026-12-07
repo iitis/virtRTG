@@ -657,7 +657,14 @@ class VolumetricXRaySource(XRaySampleSource):
 		default_fill = float(getattr(volumetric, 'm_min', -1000.0))
 		self.fill_value = float(default_fill if fill_value is None else fill_value)
 		self._inverse_global_transform = np.linalg.inv(self.global_transform)
-		self._volume = np.asarray(self.volumetric.m_volume, dtype=np.float32)
+		# Preserve native storage where SciPy's float32 sampling output has been
+		# verified to match the legacy float32 input path. Float64 and other
+		# supported host dtypes retain the established conversion behavior.
+		source_volume = np.asarray(self.volumetric.m_volume)
+		if source_volume.dtype in (np.dtype(np.int16), np.dtype(np.uint16), np.dtype(np.float32)):
+			self._volume = source_volume
+		else:
+			self._volume = source_volume.astype(np.float32, copy=False)
 		self.scalar_preprocessor = scalar_preprocessor
 		self.scalar_scale = float(scalar_scale)
 		self.scalar_bias = float(scalar_bias)
@@ -685,7 +692,31 @@ class VolumetricXRaySource(XRaySampleSource):
 		)
 		if self.volume_backend not in {"sampling", "siddon"}:
 			raise ValueError("volume_backend must be 'sampling' or 'siddon'.")
-		self._scalar_stats = None if scalar_preprocessor is None else scalar_preprocessor.estimate_volume_stats(self._volume)
+		self._scalar_stats = None
+		self._scalar_stats_config = None
+		self._refresh_scalar_stats()
+
+	def _refresh_scalar_stats(self):
+		"""Estimate preprocessing statistics only for the current active configuration."""
+		preprocessor = self.scalar_preprocessor
+		if preprocessor is None or not preprocessor.is_active():
+			self._scalar_stats = None
+			self._scalar_stats_config = None
+			return None
+
+		config = (
+			id(preprocessor),
+			str(preprocessor.mode).lower(),
+			float(preprocessor.input_low_percentile),
+			float(preprocessor.input_high_percentile),
+		)
+		if config != self._scalar_stats_config:
+			# Keep percentile statistics in legacy float32 scalar semantics even
+			# when the source adapter retains int16 or uint16 storage.
+			stats_volume = self._volume.astype(np.float32, copy=False)
+			self._scalar_stats = preprocessor.estimate_volume_stats(stats_volume)
+			self._scalar_stats_config = config
+		return self._scalar_stats
 
 	def resolve_physics_model(self, physics_model):
 		"""Return one source-local physics override layered on the global model."""
@@ -715,10 +746,12 @@ class VolumetricXRaySource(XRaySampleSource):
 			order=order,
 			mode='constant',
 			cval=self.fill_value,
+			output=np.float32,
+			prefilter=True,
 		).astype(np.float32, copy=False)
 		if self.scalar_preprocessor is None:
 			return sampled * self.scalar_scale + self.scalar_bias
-		sampled = self.scalar_preprocessor.apply(sampled, self._scalar_stats)
+		sampled = self.scalar_preprocessor.apply(sampled, self._refresh_scalar_stats())
 		return sampled * self.scalar_scale + self.scalar_bias
 
 	def sample_attenuation_world(self, points_world, physics_model):
@@ -772,6 +805,7 @@ class VolumetricXRaySource(XRaySampleSource):
 		N = int(ray_origins_world.shape[0])
 		if N == 0:
 			return np.empty((0,), dtype=np.float32)
+		scalar_stats = self._refresh_scalar_stats()
 		integrals = np.zeros(N, dtype=np.float32)
 
 		# --- Volume geometry in local space ---------------------------------
@@ -786,8 +820,6 @@ class VolumetricXRaySource(XRaySampleSource):
 
 		vol_shape = self._volume.shape  # (Nz, Ny, Nx)
 		Nz, Ny, Nx = int(vol_shape[0]), int(vol_shape[1]), int(vol_shape[2])
-		NyNx     = Ny * Nx
-		vol_flat = self._volume.ravel()  # (Nz*Ny*Nx,) read-only view
 
 		# --- Transform rays: world -> local -> voxel-index space -----------
 		inv_g = self._inverse_global_transform.astype(np.float64)
@@ -915,14 +947,15 @@ class VolumetricXRaySource(XRaySampleSource):
 			if not np.any(valid):
 				continue
 
-			# Flat index in volume array: volume[iz, iy, ix]
-			# Use 0 for invalid positions (result masked out below).
-			lin_idx = np.where(valid, iz * NyNx + iy * Nx + ix, 0)  # (n, n_cross+1)
-
-			scalar_values = vol_flat[lin_idx].astype(np.float32)  # (n, n_cross+1)
+			# Index the original layout directly. This supports strided arrays and
+			# avoids both a flattening copy and overflow in linear-index arithmetic.
+			ix_safe = np.where(valid, ix, 0)
+			iy_safe = np.where(valid, iy, 0)
+			iz_safe = np.where(valid, iz, 0)
+			scalar_values = self._volume[iz_safe, iy_safe, ix_safe].astype(np.float32, copy=False)
 
 			if self.scalar_preprocessor is not None:
-				scalar_values = self.scalar_preprocessor.apply(scalar_values, self._scalar_stats)
+				scalar_values = self.scalar_preprocessor.apply(scalar_values, scalar_stats)
 			scalar_values = scalar_values * self.scalar_scale + self.scalar_bias
 
 			source_physics_model = self.resolve_physics_model(physics_model)

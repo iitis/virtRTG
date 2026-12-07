@@ -1,6 +1,6 @@
 # Architecture and data flow
 
-This description applies to virtRTG 0.7.0 and distinguishes implemented features from extension points.
+This description applies to virtRTG 0.10.0 and distinguishes implemented features from extension points.
 
 ## Scene and acquisition configuration
 
@@ -29,6 +29,14 @@ VirtualXRay + scene objects and transforms
 Primary attenuation is represented by line integrals. Intensity mode uses a simplified Beer–Lambert-type mapping with configurable terms; integral output also retains legacy conversion semantics. For direct attenuation comparisons, use the explicit line-integral capture layer. `XRayDetector.record()` is an identity operation that returns total intensity without a new copy. It does not simulate calibrated fluence, detector electronics, noise or blur. Per-source diagnostics and integral output are not passed through that detector component.
 
 The `VirtualXRay` cache stores projection results and annotations. `DetectorImage` is a separate host workspace object for inspecting numerical data and applying presentation. Changes to its window, tone curve or presentation mode do not change the underlying attenuation integration. Exposure fusion combines presentation variants of one signal, not separate acquisitions.
+
+## Volumetric storage and source lifetime
+
+Volumetric sources share the host's native `int16`, `uint16` and `float32` arrays without an additional full-volume adapter copy. Other dtypes retain the established float32 conversion path. The source adapter does not mutate voxels or change the source array's writable flag. Interpolated sampling and active preprocessing statistics retain float32 semantics; cubic prefiltering and active percentile estimation can still allocate substantial temporary arrays.
+
+Absent or inactive scalar preprocessing does not estimate full-volume statistics. Active preprocessing statistics are refreshed when the configuration changes, including in retained Siddon sources. Construct a new adapter after source edits when updated statistics are required.
+
+The source data, geometry, metadata and projection parameters must remain stable for the duration of a projection. Changes between projections are allowed; newly constructed adapters use current source state. The adapter is not a detached snapshot, and this contract does not introduce locking, mutation tracking, copy-on-write or persistent adapter caching.
 
 ## Persistence and reproducibility
 

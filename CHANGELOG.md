@@ -1,9 +1,41 @@
 # Changelog
 
+## 0.10.0
+
+- Added shared native voxel storage for `int16`, `uint16`, and `float32`
+  volumetric X-ray sources, removing redundant full-volume adapter copies while
+  preserving projection values and source-array writability.
+- Documented the source stability contract: volume data, geometry, metadata,
+  and projection parameters remain unchanged during a projection and may
+  change between projections. Newly constructed adapters use current source
+  state; detached snapshot semantics are not required.
+- Preserved float32 interpolation and percentile-statistics semantics,
+  Siddon traversal behavior, and fallback conversion for float64 and other
+  dtypes. Numerical regression and synthetic performance measurements showed
+  matching projection output hashes and lower adapter construction time and
+  memory consumption. Cubic interpolation and active percentile estimation can
+  still require substantial temporary memory.
+- Historical validation included 64 focused native-storage tests and the
+  combined VirtRTG/VolumeToCAD suites (263 passed, 6 skipped, 10 subtests).
+
+## 0.9.0
+
+- Avoided full-volume statistics estimation when scalar preprocessing is absent or inactive and refresh active preprocessing statistics when retained Siddon sources observe configuration changes.
+- Preserved the existing conversion path and projection semantics. Historical validation included 8 focused tests and the combined VirtRTG/VolumeToCAD suites (199 passed, 6 skipped, 10 subtests).
+
+## 0.8.0
+
+- Completed a diagnostic study of volumetric source
+  preparation, memory use, and numerical fidelity. On the synthetic 512-cubed
+  int16 workload, skipping statistics for inactive preprocessing measured
+  approximately 8.36x faster source preparation and approximately 1 GiB lower
+  sampled peak process memory. No production implementation or data contract
+  changed in this diagnostic stage. These measurements were workload-specific,
+  not general performance guarantees.
+
 ## 0.7.0
 
-- Changed the project license for this publication snapshot from MIT to Apache
-  License 2.0; retained the original MIT copyright and permission notice.
+- Adopted Apache License 2.0 for version 0.7.0 and later; preserved the original MIT copyright and permission notice.
 
 - Applied simulator phantom poses to mesh and volumetric anatomy under the
   uniquely selected `VirtualXRay`, using a dedicated transform frame that
@@ -15,11 +47,10 @@
 - Disabled the extended source-to-detector helper line in the `VirtualXRay`
   gizmo.
 - Manually checked phantom positioning and local acquisition in the GUI;
-  automated tests were not run for this version, and end-to-end integration
-  verification remains incomplete.
-- Browser-requested parallel projection is currently incompatible with the
-  automatically enabled physical collimation; use cone-beam acquisition.
-  The protocol acknowledgement does not report projection completion.
+  automated tests were not run for this version and end-to-end verification
+  remains incomplete. Browser-requested parallel projection is incompatible
+  with automatically enabled physical collimation. The protocol acknowledgement
+  does not report projection completion.
 
 ## 0.6.4
 
