@@ -67,6 +67,20 @@ def _unit_vector(value, label):
 	return vector / norm
 
 
+def _valid_detector_image_window(image_obj):
+	"""Return a finite, positive presentation window or None."""
+	if not isinstance(image_obj, DetectorImage):
+		return None
+	try:
+		center = float(image_obj.presentation_window_center)
+		width = float(image_obj.presentation_window_width)
+	except (TypeError, ValueError, OverflowError):
+		return None
+	if not np.isfinite(center) or not np.isfinite(width) or width <= 0.0:
+		return None
+	return center, width
+
+
 def _build_beam_aligned_to_detector(virtual_xray, field_width_cm=15.0, field_height_cm=10.0,
 									   field_reference_distance_mm=1000.0):
 	"""Build a beam frame aimed at the detector center and oriented by its up axis.
@@ -488,6 +502,7 @@ class PropVirtualXRay(FlowPanelMixin, PropWidget):
 
 		self.refreshButton = QPushButton("Refresh")
 		self.runSimulationButton = QPushButton("Run simulation")
+		self.runAsNewImageButton = QPushButton("Run as new image")
 		self.updateDisplayButton = QPushButton("Update view")
 		self.openDetectorImageButton = QPushButton("Open detector")
 		self.cacheStageCombo = QComboBox()
@@ -514,6 +529,7 @@ class PropVirtualXRay(FlowPanelMixin, PropWidget):
 		for button in (
 			self.refreshButton,
 			self.runSimulationButton,
+			self.runAsNewImageButton,
 			self.updateDisplayButton,
 			self.openDetectorImageButton,
 			self.exportProjectionButton,
@@ -527,6 +543,7 @@ class PropVirtualXRay(FlowPanelMixin, PropWidget):
 		self.renderInfoLabel.setWordWrap(True)
 		self.renderInfoLabel.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Preferred)
 		self._add_flow_control(runGroupLayout, "", self.runSimulationButton)
+		self._add_flow_control(runGroupLayout, "", self.runAsNewImageButton)
 		self._add_flow_control(runGroupLayout, "", self.updateDisplayButton)
 		self._add_flow_control(runGroupLayout, "", self.openDetectorImageButton)
 		self._add_flow_control(runGroupLayout, "", self.refreshButton)
@@ -1117,6 +1134,7 @@ class PropVirtualXRay(FlowPanelMixin, PropWidget):
 		self.physicsAdvancedCheck.toggled.connect(self._set_advanced_physics_visible)
 		self.refreshButton.clicked.connect(self.on_refresh_requested)
 		self.runSimulationButton.clicked.connect(self.on_run_simulation)
+		self.runAsNewImageButton.clicked.connect(self.on_run_as_new_image)
 		self.updateDisplayButton.clicked.connect(self.on_update_display)
 		self.openDetectorImageButton.clicked.connect(self.on_open_detector_image)
 		self.exportProjectionButton.clicked.connect(self.on_export_projection_requested)
@@ -1663,24 +1681,44 @@ class PropVirtualXRay(FlowPanelMixin, PropWidget):
 		obj.motion_frame_mode = str(self.motionFrameModeCombo.currentData() or "active")
 		self._after_change(obj)
 
-	def _display_image_array(self, obj, auto_window=False):
-		"""Create or update one plugin-local detector image object from the cached raw projection."""
+	def _display_image_array(self, obj, auto_window=False, create_new_image=False):
+		"""Create or update a detector image from the cached raw projection."""
 		if obj.last_raw_projection is None:
-			return
+			return None
 		image_obj = getattr(obj, "last_projection_image", None)
-		if isinstance(image_obj, DetectorImage) and self._is_image_in_workspace(image_obj):
-			image_obj.sync_from_virtual_xray(obj, auto_window=auto_window)
-			image_obj.label = f"{obj.label}_projection"
+		image_is_current = isinstance(image_obj, DetectorImage) and self._is_image_in_workspace(image_obj)
+		if image_is_current and not create_new_image:
+			image_obj.sync_from_virtual_xray(obj, auto_window=auto_window, preserve_window=True)
+			image_obj.label = self._projection_image_label(obj, existing=image_obj)
 			image_obj.source_virtual_xray_label = str(obj.label)
 			AP.mainWin.dock["workspace"].refreshAll()
 			self._refresh_image_viewers(image_obj)
-			return
+			return image_obj
 
+		previous_window = _valid_detector_image_window(image_obj) if image_is_current else None
 		image_obj = DetectorImage()
 		image_obj.sync_from_virtual_xray(obj, auto_window=auto_window)
-		obj.last_projection_image = image_obj
+		if previous_window is not None:
+			image_obj.presentation_window_center, image_obj.presentation_window_width = previous_window
+		image_obj.label = self._projection_image_label(obj)
 		AP.addObject(image_obj)
+		obj.last_projection_image = image_obj
 		self._refresh_image_viewers(image_obj)
+		return image_obj
+
+	def _projection_image_label(self, obj, existing=None):
+		"""Return a unique label while retaining a current result's established suffix."""
+		base = f"{obj.label}_projection"
+		workspace = getattr(getattr(AP.mainWin, "workspace", None), "m_data", [])
+		used = {str(item.label) for item in workspace if item is not existing and hasattr(item, "label")}
+		if existing is not None and str(existing.label).startswith(base) and str(existing.label) not in used:
+			return str(existing.label)
+		if base not in used:
+			return base
+		suffix = 2
+		while f"{base}_{suffix}" in used:
+			suffix += 1
+		return f"{base}_{suffix}"
 
 	def _is_image_in_workspace(self, image_obj):
 		"""Return True if image_obj is still reachable in the workspace tree."""
@@ -1742,34 +1780,53 @@ class PropVirtualXRay(FlowPanelMixin, PropWidget):
 		return "Projection cache (*.npz *.npy *.txt *.csv *.tsv);;Projection package (*.npz);;NumPy (*.npy);;Text (*.txt);;CSV (*.csv);;TSV (*.tsv)"
 
 	def on_run_simulation(self):
-		"""Run one X-ray projection, cache the raw result and insert the display image into the workspace."""
+		"""Run one projection and update the current detector image."""
+		self._execute_simulation(create_new_image=False)
+
+	def on_run_as_new_image(self):
+		"""Run one projection and create an independent detector image."""
+		self._execute_simulation(create_new_image=True)
+
+	def _execute_simulation(self, create_new_image=False):
+		"""Run projections for both simulation actions through one guarded path."""
+		if getattr(self, "_projection_running", False):
+			return
 		obj = self.obj_ref()
 		if obj is None:
 			return
-
+		self._projection_running = True
 		self.progressBar.setValue(0)
 		self.progressBar.setVisible(True)
-		self.runSimulationButton.setEnabled(False)
-
-		# Zamroź viewery GL przed processEvents, żeby uniknąć odświeżania sceny
-		# podczas blokującego przebiegu symulacji.
-		gl_viewers = self._freeze_gl_viewers()
-
-		QApplication.processEvents()  # odmaluj pasek przed startem blokującego obliczenia
-
-		def _on_progress(fraction):
-			self.progressBar.setValue(int(fraction * 100))
-			QApplication.processEvents(QEventLoop.ExcludeUserInputEvents)
-
+		buttons = (self.runSimulationButton, self.runAsNewImageButton)
+		button_states = tuple(button.isEnabled() for button in buttons)
+		for button in buttons:
+			button.setEnabled(False)
+		gl_viewers = []
+		cursor_overridden = False
 		_t_integ = perf_counter()
-		QApplication.setOverrideCursor(Qt.WaitCursor)
 		try:
+			gl_viewers = self._freeze_gl_viewers()
+			QApplication.processEvents()
+
+			def _on_progress(fraction):
+				self.progressBar.setValue(int(fraction * 100))
+				QApplication.processEvents(QEventLoop.ExcludeUserInputEvents)
+
+			QApplication.setOverrideCursor(Qt.WaitCursor)
+			cursor_overridden = True
+			cache_fields = (
+				"last_raw_projection", "last_line_integral_projection", "last_source_projections",
+				"last_exposure_mask", "last_projected_annotations", "last_projection_image",
+			)
+			previous_cache = {name: getattr(obj, name, None) for name in cache_fields}
 			try:
 				_, stats = obj.project_and_cache(return_stats=True, progress_callback=_on_progress)
 			except Exception as exc:
+				for name, value in previous_cache.items():
+					setattr(obj, name, value)
 				QMessageBox.critical(self, "Simulation error", str(exc))
 				return
-			self._display_image_array(obj, auto_window=True)
+			self._display_image_array(obj, auto_window=True, create_new_image=create_new_image)
 			self.updateDisplayButton.setEnabled(True)
 			self.openDetectorImageButton.setEnabled(isinstance(getattr(obj, "last_projection_image", None), DetectorImage))
 			self.exportProjectionButton.setEnabled(True)
@@ -1781,17 +1838,18 @@ class PropVirtualXRay(FlowPanelMixin, PropWidget):
 				f"avgS={stats.average_samples_per_traced_pixel:.1f}, ann={projected_on_detector}"
 			)
 		finally:
-			QApplication.restoreOverrideCursor()
-			_t_integ_end = perf_counter()
-			_log.info(
-				"Simulation done in %.3f s",
-				_t_integ_end - _t_integ,
-			)
-			for v in gl_viewers:
-				v.setUpdatesEnabled(True)
-			AP.updateAllViews()
-			self.progressBar.setVisible(False)
-			self.runSimulationButton.setEnabled(True)
+			try:
+				if cursor_overridden:
+					QApplication.restoreOverrideCursor()
+				_log.info("Simulation done in %.3f s", perf_counter() - _t_integ)
+				for viewer in gl_viewers:
+					viewer.setUpdatesEnabled(True)
+				AP.updateAllViews()
+			finally:
+				self.progressBar.setVisible(False)
+				for button, was_enabled in zip(buttons, button_states):
+					button.setEnabled(was_enabled)
+				self._projection_running = False
 
 
 	def on_update_display(self):

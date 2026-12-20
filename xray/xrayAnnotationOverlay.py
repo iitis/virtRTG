@@ -68,15 +68,15 @@ class XRayAnnotationProjectionContext:
 
 	def object_point_to_reference(self, scene_object, point_xyz):
 		"""Return one local object-space point expressed in the VirtualXRay reference frame."""
-		local_point = np.asarray(point_xyz, dtype=np.float32)
-		local_point_h = np.append(local_point, 1.0).astype(np.float32)
+		local_point = np.asarray(point_xyz, dtype=np.float64)
+		local_point_h = np.append(local_point, 1.0).astype(np.float64)
 		if callable(self.object_transform_resolver):
-			object_transform = np.asarray(self.object_transform_resolver(scene_object), dtype=np.float32)
-			return (object_transform @ local_point_h)[:3].astype(np.float32)
-		global_transform = np.asarray(scene_object.getGlobalTransformation(), dtype=np.float32)
+			object_transform = np.asarray(self.object_transform_resolver(scene_object), dtype=np.float64)
+			return (object_transform @ local_point_h)[:3]
+		global_transform = np.asarray(scene_object.getGlobalTransformation(), dtype=np.float64)
 		global_point_h = global_transform @ local_point_h
-		reference_transform_inv = np.linalg.inv(np.asarray(self.reference_transform, dtype=np.float32))
-		return (reference_transform_inv @ global_point_h)[:3].astype(np.float32)
+		reference_transform_inv = np.linalg.inv(np.asarray(self.reference_transform, dtype=np.float64))
+		return (reference_transform_inv @ global_point_h)[:3]
 
 	def format_overlay_label(self, base_label):
 		"""Return one overlay label optionally suffixed with the current frame marker."""
@@ -84,15 +84,15 @@ class XRayAnnotationProjectionContext:
 
 	def project_reference_point(self, point_ref):
 		"""Project one reference-space point onto the detector plane."""
-		point_ref = np.asarray(point_ref, dtype=np.float32)
-		detector_origin = np.asarray(self.geometry.detector_origin_ref, dtype=np.float32)
-		detector_u = np.asarray(self.geometry.detector_u_ref, dtype=np.float32)
-		detector_v = np.asarray(self.geometry.detector_v_ref, dtype=np.float32)
-		detector_normal = np.asarray(self.geometry.detector_normal_ref_vector(), dtype=np.float32)
+		point_ref = np.asarray(point_ref, dtype=np.float64)
+		detector_origin = np.asarray(self.geometry.detector_origin_ref, dtype=np.float64)
+		detector_u = np.asarray(self.geometry.detector_u_ref, dtype=np.float64)
+		detector_v = np.asarray(self.geometry.detector_v_ref, dtype=np.float64)
+		detector_normal = np.asarray(self.geometry.detector_normal_ref_vector(), dtype=np.float64)
 		epsilon = 1e-8
 
 		if self.geometry.is_cone_beam():
-			ray_origin = np.asarray(self.geometry.source_position_ref, dtype=np.float32)
+			ray_origin = np.asarray(self.geometry.source_position_ref, dtype=np.float64)
 			ray_direction = point_ref - ray_origin
 			if float(np.linalg.norm(ray_direction)) <= epsilon:
 				return {
@@ -104,7 +104,7 @@ class XRayAnnotationProjectionContext:
 				}
 		else:
 			ray_origin = point_ref
-			ray_direction = np.asarray(self.geometry.ray_direction_ref, dtype=np.float32)
+			ray_direction = np.asarray(self.geometry.ray_direction_ref, dtype=np.float64)
 			if float(np.linalg.norm(ray_direction)) <= epsilon:
 				return {
 					"status": "invalid_direction",
@@ -125,7 +125,7 @@ class XRayAnnotationProjectionContext:
 			}
 
 		ray_parameter = float(np.dot(detector_origin - ray_origin, detector_normal) / denominator)
-		if ray_parameter < 0.0:
+		if self.geometry.is_cone_beam() and ray_parameter < 0.0:
 			return {
 				"status": "behind_ray_origin",
 				"detector_point_ref": None,
@@ -145,7 +145,7 @@ class XRayAnnotationProjectionContext:
 		in_bounds = 0.0 <= u_coord <= float(width - 1) and 0.0 <= v_coord <= float(height - 1)
 		return {
 			"status": "projected",
-			"detector_point_ref": detector_point_ref.astype(np.float32),
+			"detector_point_ref": detector_point_ref.astype(np.float64),
 			"detector_pixel_uv": (u_coord, v_coord),
 			"visible": True,
 			"in_bounds": in_bounds,

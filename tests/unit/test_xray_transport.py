@@ -48,4 +48,27 @@ def test_transport_integrates_only_prepared_hit_rays_and_returns_flat_maps():
     )
     assert result.total_work_count == 7
     assert result.traced_pixels == 2
-    assert result.per_source_stats[0]["label"] == "_PreparedDirectSource"
+    assert result.per_source_stats[0]["label"] == "prepared"
+    assert result.per_source_stats[0]["source_index"] == 0
+
+
+def test_repeated_direct_adapter_keeps_one_contribution_and_stat_per_occurrence():
+    """Repeated adapter identity must not collapse source occurrence attribution."""
+    source = _PreparedDirectSource()
+    model = XRayTransportModel([source, source])
+    ray_origins = np.arange(12, dtype=np.float32).reshape(4, 3)
+    ray_directions = np.ones((4, 3), dtype=np.float32)
+    starts = np.array([0.0, 1.0, 0.0, 2.0], dtype=np.float32)
+    ends = np.array([0.0, 3.0, 0.0, 4.0], dtype=np.float32)
+    result = model.integrate(
+        geometry=object(), physics_model=object(), reference_transform=np.eye(4),
+        ray_origins=ray_origins, ray_directions=ray_directions,
+        t_starts=starts, t_ends=ends,
+        hit_mask=np.array([False, True, False, True]), hit_indices=np.array([1, 3]),
+        detector_shape_hw=(2, 2), step_mm=0.5,
+    )
+    assert np.array_equal(result.per_source_primary_integrals[0], [0, 1.25, 0, 2.5])
+    assert np.array_equal(result.per_source_primary_integrals[1], [0, 1.25, 0, 2.5])
+    assert np.array_equal(result.total_primary_integral, [0, 2.5, 0, 5.0])
+    assert [entry["source_index"] for entry in result.per_source_stats] == [0, 1]
+    assert [entry["label"] for entry in result.per_source_stats] == ["prepared", "prepared"]

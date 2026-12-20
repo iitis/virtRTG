@@ -250,6 +250,43 @@ class DetectorImage(Object):
 		self.package_metadata = {}
 		self.active_layer_key = None
 
+	@staticmethod
+	def _package_source_index(layer):
+		"""Resolve an explicit or legacy key-encoded per-source index."""
+		key = str(layer.get("key", ""))
+		index = layer.get("source_index")
+		if index is None:
+			parts = key.split("_")
+			index = int(parts[1]) if len(parts) >= 3 and parts[0] == "source" and parts[1].isdigit() else 0
+		return int(index)
+
+	@classmethod
+	def _validate_package_source_attribution(cls, layers):
+		"""Reject package rows that assign conflicting data to one source occurrence."""
+		seen = {}
+		for layer in layers:
+			if layer.get("role") != "per_source":
+				continue
+			index = cls._package_source_index(layer)
+			stage = str(layer.get("stage", "raw")).strip().lower()
+			label = str(layer.get("source_label", "")).strip()
+			if not label:
+				label = str(layer.get("label", "")).strip()
+				for suffix in (" raw", " line integral", " line_integral"):
+					if label.lower().endswith(suffix):
+						label = label[:-len(suffix)].rstrip()
+						break
+			source_type = str(layer.get("source_type", "")).strip()
+			previous = seen.setdefault(index, {"label": None, "source_type": None, "stages": set()})
+			if stage in previous["stages"]:
+				raise ValueError(f"Ambiguous per-source package attribution for source_index {index}.")
+			for field_name, value in (("label", label), ("source_type", source_type)):
+				if value and previous[field_name] and previous[field_name] != value:
+					raise ValueError(f"Ambiguous per-source package attribution for source_index {index}.")
+				if value:
+					previous[field_name] = value
+			previous["stages"].add(stage)
+
 	def set_projection_package(self, package_images, package_layers, metadata=None, active_layer_key=None, auto_window=False):
 		"""Replace the optional projection package stored by this detector image."""
 		normalized_images = {}
@@ -265,6 +302,7 @@ class DetectorImage(Object):
 			if normalized_layer["key"] not in normalized_images:
 				continue
 			normalized_layers.append(normalized_layer)
+		self._validate_package_source_attribution(normalized_layers)
 
 		if not normalized_layers and normalized_images:
 			first_key = next(iter(normalized_images.keys()))
@@ -795,13 +833,25 @@ class DetectorImage(Object):
 			auto_window=auto_window,
 		)
 
-	def sync_from_virtual_xray(self, virtual_xray, auto_window=False):
+	def sync_from_virtual_xray(self, virtual_xray, auto_window=False, preserve_window=False):
 		"""Copy raw data, presentation settings, and overlays from one `VirtualXRay` object."""
+		previous_window = None
+		if preserve_window:
+			try:
+				center = float(self.presentation_window_center)
+				width = float(self.presentation_window_width)
+			except (TypeError, ValueError, OverflowError):
+				pass
+			else:
+				if np.isfinite(center) and np.isfinite(width) and width > 0.0:
+					previous_window = (center, width)
 		self.source_virtual_xray_label = str(getattr(virtual_xray, "label", ""))
 		self.label = f"{self.source_virtual_xray_label}_projection"
 		defaults_getter = getattr(virtual_xray, "get_detector_image_defaults", None)
 		defaults = defaults_getter() if callable(defaults_getter) else getattr(virtual_xray, "detector_image_defaults", None)
 		self.apply_presentation_defaults(defaults)
+		if previous_window is not None:
+			self.presentation_window_center, self.presentation_window_width = previous_window
 		self.set_projected_annotations(getattr(virtual_xray, "last_projected_annotations", None))
 		mask = getattr(virtual_xray, "last_exposure_mask", None)
 		self.exposure_mask = None if mask is None else np.asarray(mask, dtype=bool).copy()
@@ -855,14 +905,13 @@ class DetectorImage(Object):
 				"source_label": source_label,
 				"source_type": str(source_projection.source_type),
 			})
-		should_auto_window = bool(
-			auto_window
-			and (
-				self.presentation_window_center is None
-				or self.presentation_window_width is None
-				or float(self.presentation_window_width) <= 0.0
-			)
-		)
+		try:
+			center = float(self.presentation_window_center)
+			width = float(self.presentation_window_width)
+			valid_window = np.isfinite(center) and np.isfinite(width) and width > 0.0
+		except (TypeError, ValueError, OverflowError):
+			valid_window = False
+		should_auto_window = bool(auto_window and not valid_window)
 		self.set_projection_package(
 			package_images=package_images,
 			package_layers=package_layers,

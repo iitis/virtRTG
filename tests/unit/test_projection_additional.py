@@ -257,10 +257,10 @@ def test_scene_render_returns_presented_image_and_projection_stats():
 	image, stats = scene.render(config=config, return_stats=True)
 
 	assert image.shape == (2, 2)
-	assert np.allclose(image, np.full((2, 2), 1.5, dtype=np.float32))
+	assert np.allclose(image, np.full((2, 2), 1.0, dtype=np.float32))
 	assert stats.traced_pixels == 4
 	assert stats.total_pixels == 4
-	assert stats.total_sample_count == 12
+	assert stats.total_sample_count == 8
 	assert stats.projection_mode == "parallel"
 	assert "Detector:" in stats.format_report()
 
@@ -288,13 +288,13 @@ def test_scene_project_capture_exposes_additive_per_source_line_integrals():
 
 	assert capture.stats is not None
 	assert capture.stats.source_count == 2
-	assert np.allclose(capture.line_integral_image, [[2.25]], atol=1e-6)
-	assert np.allclose(capture.detector_image, [[2.25]], atol=1e-6)
+	assert np.allclose(capture.line_integral_image, [[1.5]], atol=1e-6)
+	assert np.allclose(capture.detector_image, [[1.5]], atol=1e-6)
 	assert len(capture.source_projections) == 2
-	assert np.allclose(capture.source_projections[0].line_integral_image, [[1.5]], atol=1e-6)
-	assert np.allclose(capture.source_projections[1].line_integral_image, [[0.75]], atol=1e-6)
-	assert np.allclose(capture.source_projections[0].detector_image, [[1.5]], atol=1e-6)
-	assert np.allclose(capture.source_projections[1].detector_image, [[0.75]], atol=1e-6)
+	assert np.allclose(capture.source_projections[0].line_integral_image, [[1.0]], atol=1e-6)
+	assert np.allclose(capture.source_projections[1].line_integral_image, [[0.5]], atol=1e-6)
+	assert np.allclose(capture.source_projections[0].detector_image, [[1.0]], atol=1e-6)
+	assert np.allclose(capture.source_projections[1].detector_image, [[0.5]], atol=1e-6)
 	assert np.allclose(
 		capture.source_projections[0].line_integral_image + capture.source_projections[1].line_integral_image,
 		capture.line_integral_image,
@@ -398,6 +398,148 @@ def test_runtime_tube_overrides_legacy_source_and_parallel_keeps_geometry_mode()
 	configured = scene.project_capture(XRayProjectionConfig(geometry, model, tube_model=component), return_stats=True)
 	assert configured.stats.traced_pixels == 0
 	assert legacy.line_integral_image[0, 0] > 0.0
+
+
+def test_cone_ray_intervals_stop_at_each_detector_pixel_and_runtime_focal_point(monkeypatch):
+	"""Clip scene intervals at per-pixel detector distance before transport dispatch."""
+	from plugins.virtRTG.xray.xrayTransport import XRayTransportModel
+
+	geometry = XRayProjectionGeometry.from_detector_pose(
+		detector_center_ref=[0.0, 0.0, 100.0], detector_normal_ref=[0.0, 0.0, -1.0],
+		detector_up_ref=[0.0, 1.0, 0.0], detector_shape_hw=[3, 3], detector_pixel_size_mm=20.0,
+		source_position_ref=[0.0, 0.0, 0.0],
+	)
+	projector = XRayProjector([_ConstantBoxSource(0.5)])
+	model = XRayPhysicsModel(output_mode="integral")
+	observed = []
+	original = XRayTransportModel.integrate
+
+	def record_intervals(self, **kwargs):
+		observed.append({key: np.asarray(kwargs[key]).copy() for key in (
+			"ray_origins", "ray_directions", "t_starts", "t_ends", "hit_mask", "hit_indices",
+		)})
+		return original(self, **kwargs)
+
+	monkeypatch.setattr(XRayTransportModel, "integrate", record_intervals)
+	projector.project_capture(XRayProjectionConfig(geometry, model))
+	first = observed[-1]
+	distance = np.linalg.norm(
+		(np.asarray(geometry.detector_origin_ref)[None, :] +
+		 np.asarray(geometry.detector_u_ref)[None, :] * np.tile(np.arange(3), 3)[:, None] +
+		 np.asarray(geometry.detector_v_ref)[None, :] * np.repeat(np.arange(3), 3)[:, None]) -
+		 np.zeros((9, 3)), axis=1,
+	)
+	assert np.all(first["t_ends"] <= distance + 1e-5)
+	assert np.any(first["t_ends"] < distance - 1e-3)  # scene AABB still clips valid rays
+	assert np.array_equal(first["hit_indices"], np.flatnonzero(first["hit_mask"]))
+
+	# A box wholly behind the detector has no active transport rays.
+	class BehindDetector(_ConstantBoxSource):
+		def bounds_world(self):
+			return np.array([-1, -1, 110], np.float32), np.array([1, 1, 120], np.float32)
+
+	behind = XRayProjector([BehindDetector()])
+	behind.project_capture(XRayProjectionConfig(geometry, model))
+	assert not observed[-1]["hit_mask"].any()
+	assert observed[-1]["hit_indices"].size == 0
+
+	# The runtime tube snapshot controls the endpoint, independently of legacy geometry SID.
+	tube = XRayTube(FocalSpotSamples.point((100.0, 0.0, 0.0), "virtual_xray_ref_mm"))
+	projector.project_capture(XRayProjectionConfig(geometry, model, tube_model=tube))
+	configured = observed[-1]
+	assert np.allclose(configured["ray_origins"], [100.0, 0.0, 0.0])
+	assert np.all(configured["t_ends"] <= np.linalg.norm(
+		(np.asarray(geometry.detector_origin_ref)[None, :] +
+		 np.asarray(geometry.detector_u_ref)[None, :] * np.tile(np.arange(3), 3)[:, None] +
+		 np.asarray(geometry.detector_v_ref)[None, :] * np.repeat(np.arange(3), 3)[:, None]) -
+		 np.array([100.0, 0.0, 0.0]), axis=1) + 1e-5)
+
+
+def test_cone_detector_plane_and_behind_source_bounds_are_clipped(monkeypatch):
+	"""A detector-crossing box ends at the detector; source-side geometry is excluded."""
+	from plugins.virtRTG.xray.xrayTransport import XRayTransportModel
+
+	geometry = XRayProjectionGeometry.from_detector_pose(
+		detector_center_ref=[0.0, 0.0, 100.0], detector_normal_ref=[0.0, 0.0, -1.0],
+		detector_up_ref=[0.0, 1.0, 0.0], detector_shape_hw=[1, 1], detector_pixel_size_mm=1.0,
+		source_position_ref=[0.0, 0.0, 0.0],
+	)
+	observed = []
+	original = XRayTransportModel.integrate
+	def record(self, **kwargs):
+		observed.append({key: np.asarray(kwargs[key]).copy() for key in ("t_starts", "t_ends", "hit_mask")})
+		return original(self, **kwargs)
+	monkeypatch.setattr(XRayTransportModel, "integrate", record)
+
+	class CrossingDetector(_ConstantBoxSource):
+		def bounds_world(self):
+			return np.array([-1, -1, 95], np.float32), np.array([1, 1, 105], np.float32)
+
+	model = XRayPhysicsModel(output_mode="integral")
+	XRayProjector([CrossingDetector()]).project_capture(XRayProjectionConfig(geometry, model))
+	assert observed[-1]["hit_mask"].tolist() == [True]
+	assert np.isclose(observed[-1]["t_starts"][0], 95.0)
+	assert np.isclose(observed[-1]["t_ends"][0], 100.0)
+
+	class BehindSource(_ConstantBoxSource):
+		def bounds_world(self):
+			return np.array([-1, -1, -20], np.float32), np.array([1, 1, -10], np.float32)
+
+	XRayProjector([BehindSource()]).project_capture(XRayProjectionConfig(geometry, model))
+	assert not observed[-1]["hit_mask"].any()
+
+
+@pytest.mark.parametrize("window_mode", ["ray", "planar"])
+def test_cone_endpoint_is_intersected_with_existing_depth_windows(monkeypatch, window_mode):
+	"""Ray and planar windows remain intersections with the clipped physical interval."""
+	from plugins.virtRTG.xray.xrayTransport import XRayTransportModel
+
+	geometry = XRayProjectionGeometry(
+		detector_origin_ref=[0, 0, 10], detector_u_ref=[1, 0, 0], detector_v_ref=[0, 1, 0],
+		detector_shape_hw=[1, 1], source_position_ref=[0, 0, -10], step_mm=0.25,
+		depth_window_mode=window_mode, depth_window_mm=(11.0, 11.5),
+		depth_window_origin_ref=[0, 0, -10], depth_window_axis_ref=[0, 0, 1],
+	)
+	seen = {}
+	original = XRayTransportModel.integrate
+	def record(self, **kwargs):
+		seen.update({key: np.asarray(kwargs[key]).copy() for key in ("t_starts", "t_ends", "hit_mask")})
+		return original(self, **kwargs)
+	monkeypatch.setattr(XRayTransportModel, "integrate", record)
+	XRayProjector([_ConstantBoxSource()]).project_capture(
+		XRayProjectionConfig(geometry, XRayPhysicsModel(output_mode="integral")),
+	)
+	assert seen["hit_mask"].tolist() == [True]
+	assert np.isclose(seen["t_starts"][0], 11.0)
+	assert np.isclose(seen["t_ends"][0], 11.5)
+
+
+def test_cone_depth_window_beyond_detector_is_empty_and_parallel_remains_half_ray(monkeypatch):
+	"""A beyond-detector window is empty; parallel rays still start at the detector."""
+	from plugins.virtRTG.xray.xrayTransport import XRayTransportModel
+
+	seen = []
+	original = XRayTransportModel.integrate
+	def record(self, **kwargs):
+		seen.append({key: np.asarray(kwargs[key]).copy() for key in ("t_starts", "t_ends", "hit_mask")})
+		return original(self, **kwargs)
+	monkeypatch.setattr(XRayTransportModel, "integrate", record)
+	model = XRayPhysicsModel(output_mode="integral")
+	cone = XRayProjectionGeometry(
+		detector_origin_ref=[0, 0, 0], detector_u_ref=[1, 0, 0], detector_v_ref=[0, 1, 0],
+		detector_shape_hw=[1, 1], source_position_ref=[0, 0, -10],
+		depth_window_mode="ray", depth_window_mm=(11.0, 20.0),
+	)
+	XRayProjector([_ConstantBoxSource()]).project_capture(XRayProjectionConfig(cone, model))
+	assert not seen[-1]["hit_mask"].any()
+	parallel = XRayProjectionGeometry(
+		detector_origin_ref=[0.5, 0.5, 0], detector_u_ref=[1, 0, 0], detector_v_ref=[0, 1, 0],
+		detector_shape_hw=[1, 1], ray_direction_ref=[0, 0, 1],
+	)
+	XRayProjector([_ConstantBoxSource()]).project_capture(XRayProjectionConfig(parallel, model))
+	assert np.isclose(seen[-1]["t_starts"][0], 0.0)
+	assert np.isclose(seen[-1]["t_ends"][0], 2.0)
+	assert seen[-1]["hit_mask"].tolist() == [True]
 
 
 def test_runtime_collimator_component_owns_mask_and_overrides_geometry(monkeypatch):
@@ -525,7 +667,7 @@ def test_scene_project_respects_ray_depth_window_limits():
 
 	image = scene.project(config=config, return_stats=False)
 
-	assert np.allclose(image, [[0.5]], atol=1e-6)
+	assert np.allclose(image, [[0.05]], atol=1e-6)
 
 
 def test_virtual_xray_cached_projection_roundtrip_supports_npy_and_text(tmp_path):
@@ -615,7 +757,7 @@ def test_scene_sources_inherit_global_material_response_by_default():
 		dtype=np.float32,
 	)[0])
 
-	assert np.allclose(image, [[expected_mu * 3.0]], atol=1e-6)
+	assert np.allclose(image, [[expected_mu * 2.0]], atol=1e-6)
 
 
 def test_scene_sources_can_override_material_response_per_source():
@@ -656,7 +798,7 @@ def test_scene_sources_can_override_material_response_per_source():
 		dtype=np.float32,
 	)[0])
 
-	assert np.allclose(image, [[expected_mu * 3.0]], atol=1e-6)
+	assert np.allclose(image, [[expected_mu * 2.0]], atol=1e-6)
 
 
 def test_detector_image_projection_package_roundtrip_preserves_layers_and_metadata(tmp_path):
@@ -672,7 +814,14 @@ def test_detector_image_projection_package_roundtrip_preserves_layers_and_metada
 			"source_type": "mesh",
 			"detector_image": np.array([[5.0, 6.0]], dtype=np.float32),
 			"line_integral_image": np.array([[7.0, 8.0]], dtype=np.float32),
-		})()
+		})(),
+		type("SourceProjection", (), {
+			"source_index": 1,
+			"label": "Bone",
+			"source_type": "mesh",
+			"detector_image": np.array([[9.0, 10.0]], dtype=np.float32),
+			"line_integral_image": np.array([[11.0, 12.0]], dtype=np.float32),
+		})(),
 	]
 	virtual_xray.last_projected_annotations = XRayOverlayProjectionSet(
 		detector_shape_hw=(1, 2),
@@ -695,6 +844,8 @@ def test_detector_image_projection_package_roundtrip_preserves_layers_and_metada
 	assert "composited_line_integral" in layer_keys
 	assert "source_000_raw" in layer_keys
 	assert "source_000_line_integral" in layer_keys
+	assert "source_001_raw" in layer_keys
+	assert "source_001_line_integral" in layer_keys
 	assert detector_image.package_metadata["simulation_context"]["detector_image_defaults"]["mode"] == "film"
 
 	export_path = tmp_path / "detector_package.npz"
@@ -714,8 +865,68 @@ def test_detector_image_projection_package_roundtrip_preserves_layers_and_metada
 	assert imported.overlay_projection_set is not None
 	assert len(imported.overlay_projection_set.items) == 1
 
+	restored_virtual_xray = VirtualXRay()
+	restored_virtual_xray.import_cached_projection(export_path)
+	assert [entry.source_index for entry in restored_virtual_xray.last_source_projections] == [0, 1]
+	assert [entry.label for entry in restored_virtual_xray.last_source_projections] == ["Bone", "Bone"]
+	assert np.array_equal(restored_virtual_xray.last_source_projections[1].line_integral_image, [[11.0, 12.0]])
+	payload_copy = VirtualXRay()
+	payload_copy.apply_projection_cache_payload(restored_virtual_xray.projection_cache_payload())
+	assert [entry.source_index for entry in payload_copy.last_source_projections] == [0, 1]
+	assert np.array_equal(payload_copy.last_source_projections[0].line_integral_image, [[7.0, 8.0]])
+	exported_sources = restored_virtual_xray.export_cached_source_projections(tmp_path / "source_exports", stage="line_integral")
+	assert [path.name for path in exported_sources] == ["000_Bone.npy", "001_Bone.npy"]
+	assert np.array_equal(np.load(exported_sources[0]), [[7.0, 8.0]])
+	assert np.array_equal(np.load(exported_sources[1]), [[11.0, 12.0]])
+	with pytest.raises(ValueError, match="duplicate source_index"):
+		VirtualXRay().apply_projection_cache_payload({
+			"source_projections": [
+				{"source_index": 0, "raw_projection": [[1]], "line_integral_projection": [[1]]},
+				{"source_index": 0, "raw_projection": [[2]], "line_integral_projection": [[2]]},
+			],
+		})
+	resolved_copy = VirtualXRay()
+	resolved_copy.apply_projection_cache_payload({
+		"source_projections": [
+			{"source_index": 5, "raw_projection": [[5.0]]},
+			{"label": "implicit", "raw_projection": [[1.0]], "line_integral_projection": [[1.0]]},
+			{"source_index": 0, "label": "explicit", "raw_projection": [[0.0]], "line_integral_projection": [[0.0]]},
+		],
+	})
+	assert [entry.source_index for entry in resolved_copy.last_source_projections] == [1, 0]
+
 	imported.set_active_layer("composited_raw", auto_window=False)
 	assert np.allclose(imported.raw_array, [[1.0, 2.0]], atol=1e-6)
+
+
+def test_projection_package_import_rejects_duplicate_source_stage_attribution(tmp_path):
+	"""Direct and VirtualXRay imports reject ambiguous rows through shared validation."""
+	virtual_xray = VirtualXRay()
+	virtual_xray.last_raw_projection = np.zeros((1, 1), dtype=np.float32)
+	virtual_xray.last_source_projections = [
+		type("SourceProjection", (), {
+			"source_index": 0, "label": "same", "source_type": "mesh",
+			"detector_image": np.asarray([[1.0]], dtype=np.float32),
+			"line_integral_image": np.asarray([[1.0]], dtype=np.float32),
+		})(),
+	]
+	detector_image = DetectorImage()
+	detector_image.sync_from_virtual_xray(virtual_xray, auto_window=False)
+	valid_path = tmp_path / "valid-package.npz"
+	detector_image.export_array(valid_path)
+	with np.load(valid_path, allow_pickle=False) as archive:
+		metadata = json.loads(str(archive["metadata_json"].tolist()))
+		arrays = {name: archive[name].copy() for name in archive.files if name != "metadata_json"}
+	duplicate = dict(next(layer for layer in metadata["layers"]
+		if layer.get("role") == "per_source" and layer.get("stage") == "raw"))
+	metadata["layers"].append(duplicate)
+	path = tmp_path / "ambiguous-package.npz"
+	arrays["metadata_json"] = np.asarray(json.dumps(metadata), dtype=np.str_)
+	np.savez_compressed(path, **arrays)
+	with pytest.raises(ValueError, match="Ambiguous per-source package attribution"):
+		DetectorImage().import_array(path, auto_window=False)
+	with pytest.raises(ValueError, match="Ambiguous per-source package attribution"):
+		VirtualXRay().import_cached_projection(path)
 
 
 def test_detector_image_defaults_roundtrip_preserves_log_and_clahe_settings(tmp_path):
@@ -745,6 +956,241 @@ def test_detector_image_defaults_roundtrip_preserves_log_and_clahe_settings(tmp_
 	assert imported.presentation_clahe_clip_limit == 3.0
 	assert imported.presentation_clahe_tile_grid_size == 12
 	assert imported.presentation_robust_low_percentile == 1.5
+
+
+def test_run_simulation_updates_existing_detector_image_data_without_changing_window(monkeypatch):
+	"""A new capture replaces raw data while preserving the workspace image and its window."""
+	from types import SimpleNamespace
+	from plugins.virtRTG.gui import propVirtualXRay as panel_module
+
+	virtual_xray = VirtualXRay()
+	virtual_xray.label = "window-test"
+	virtual_xray.last_raw_projection = np.asarray([[10.0, 20.0]], dtype=np.float32)
+	virtual_xray.set_detector_image_defaults({"mode": "film", "gamma": 1.4, "window_center": 15.0, "window_width": 10.0})
+	image = DetectorImage(array=np.asarray([[1.0, 2.0]], dtype=np.float32))
+	image.presentation_window_center = 1.5
+	image.presentation_window_width = 1.0
+	image.presentation_invert = True
+	virtual_xray.last_projection_image = image
+
+	workspace = SimpleNamespace(m_data=[image])
+	main_window = SimpleNamespace(
+		workspace=workspace,
+		dock={"workspace": SimpleNamespace(refreshAll=lambda: None)},
+	)
+	monkeypatch.setattr(panel_module, "AP", SimpleNamespace(mainWin=main_window))
+	panel = SimpleNamespace(
+		_is_image_in_workspace=lambda obj: obj in workspace.m_data,
+		_projection_image_label=lambda obj, existing=None: panel_module.PropVirtualXRay._projection_image_label(panel, obj, existing),
+		_refresh_image_viewers=lambda obj: None,
+	)
+	panel_module.PropVirtualXRay._display_image_array(panel, virtual_xray, auto_window=True)
+
+	assert virtual_xray.last_projection_image is image
+	np.testing.assert_array_equal(image.raw_array, [[10.0, 20.0]])
+	assert image.presentation_window_center == 1.5
+	assert image.presentation_window_width == 1.0
+	assert image.presentation_invert is False
+	assert image.presentation_mode == "film"
+	assert image.presentation_gamma == 1.4
+
+
+def test_run_as_new_image_keeps_prior_result_independent_and_inherits_window(monkeypatch):
+	"""New result images inherit only the window and do not mutate older results."""
+	from types import SimpleNamespace
+	from plugins.virtRTG.gui import propVirtualXRay as panel_module
+
+	virtual_xray = VirtualXRay()
+	virtual_xray.label = "new-result"
+	virtual_xray.last_raw_projection = np.asarray([[10.0, 20.0]], dtype=np.float32)
+	previous = DetectorImage(array=np.asarray([[1.0, 2.0]], dtype=np.float32))
+	previous.label = "new-result_projection"
+	previous.presentation_window_center = 1.5
+	previous.presentation_window_width = 1.0
+	previous.presentation_invert = True
+	previous.package_images = {"old": np.asarray([[3.0]], dtype=np.float32)}
+	previous.package_layers = [{"key": "old", "label": "Old", "stage": "raw", "role": "source"}]
+	previous_overlay = object()
+	previous.overlay_projection_set = previous_overlay
+	virtual_xray.last_projection_image = previous
+	workspace = SimpleNamespace(m_data=[previous])
+	main_window = SimpleNamespace(
+		workspace=workspace,
+		dock={"workspace": SimpleNamespace(refreshAll=lambda: None)},
+	)
+	application = SimpleNamespace(mainWin=main_window)
+	application.addObject = lambda image: workspace.m_data.append(image)
+	monkeypatch.setattr(panel_module, "AP", application)
+	panel = SimpleNamespace(
+		_is_image_in_workspace=lambda obj: obj in workspace.m_data,
+		_projection_image_label=lambda obj, existing=None: panel_module.PropVirtualXRay._projection_image_label(panel, obj, existing),
+		_refresh_image_viewers=lambda obj: None,
+	)
+
+	new_image = panel_module.PropVirtualXRay._display_image_array(
+		panel, virtual_xray, auto_window=True, create_new_image=True,
+	)
+	assert new_image is not previous
+	assert virtual_xray.last_projection_image is new_image
+	assert workspace.m_data == [previous, new_image]
+	assert new_image.label == "new-result_projection_2"
+	assert new_image.presentation_window_center == 1.5
+	assert new_image.presentation_window_width == 1.0
+	np.testing.assert_array_equal(new_image.raw_array, [[10.0, 20.0]])
+
+	virtual_xray.last_raw_projection = np.asarray([[30.0, 40.0]], dtype=np.float32)
+	panel_module.PropVirtualXRay._display_image_array(panel, virtual_xray, auto_window=True)
+	np.testing.assert_array_equal(new_image.raw_array, [[30.0, 40.0]])
+	np.testing.assert_array_equal(previous.raw_array, [[1.0, 2.0]])
+	np.testing.assert_array_equal(previous.package_images["old"], [[3.0]])
+	assert previous.package_layers == [{"key": "old", "label": "Old", "stage": "raw", "role": "source"}]
+	assert previous.overlay_projection_set is previous_overlay
+	assert previous.presentation_window_center == 1.5
+	assert previous.presentation_window_width == 1.0
+	assert previous.presentation_invert is True
+
+
+def test_detector_image_sync_auto_initializes_missing_or_invalid_window():
+	"""New detector images and existing images without a valid window initialize automatically."""
+	virtual_xray = VirtualXRay()
+	virtual_xray.last_raw_projection = np.asarray([[2.0, 6.0]], dtype=np.float32)
+	image = DetectorImage()
+	image.sync_from_virtual_xray(virtual_xray, auto_window=True)
+	assert image.presentation_window_center is not None
+	assert image.presentation_window_width > 0.0
+
+	image.presentation_window_center = float("nan")
+	image.presentation_window_width = 0.0
+	virtual_xray.last_raw_projection = np.asarray([[10.0, 20.0]], dtype=np.float32)
+	image.sync_from_virtual_xray(virtual_xray, auto_window=True)
+	assert np.isfinite(image.presentation_window_center)
+	assert np.isfinite(image.presentation_window_width)
+	assert image.presentation_window_width > 0.0
+
+
+def test_run_simulation_recreates_deleted_detector_image_with_automatic_window(monkeypatch):
+	"""A result image removed from the workspace is replaced with a fresh auto-windowed image."""
+	from types import SimpleNamespace
+	from plugins.virtRTG.gui import propVirtualXRay as panel_module
+
+	virtual_xray = VirtualXRay()
+	virtual_xray.last_raw_projection = np.asarray([[4.0, 8.0]], dtype=np.float32)
+	deleted_image = DetectorImage(array=np.asarray([[0.0, 1.0]], dtype=np.float32))
+	virtual_xray.last_projection_image = deleted_image
+	workspace = SimpleNamespace(m_data=[])
+	main_window = SimpleNamespace(
+		workspace=workspace,
+		dock={"workspace": SimpleNamespace(refreshAll=lambda: None)},
+	)
+	application = SimpleNamespace(mainWin=main_window)
+	application.addObject = lambda image: workspace.m_data.append(image)
+	monkeypatch.setattr(panel_module, "AP", application)
+	panel = SimpleNamespace(
+		_is_image_in_workspace=lambda obj: obj in workspace.m_data,
+		_projection_image_label=lambda obj, existing=None: panel_module.PropVirtualXRay._projection_image_label(panel, obj, existing),
+		_refresh_image_viewers=lambda obj: None,
+	)
+	panel_module.PropVirtualXRay._display_image_array(panel, virtual_xray, auto_window=True)
+
+	assert virtual_xray.last_projection_image is not deleted_image
+	assert workspace.m_data == [virtual_xray.last_projection_image]
+	assert virtual_xray.last_projection_image.presentation_window_center == 6.0
+	assert virtual_xray.last_projection_image.presentation_window_width > 0.0
+
+
+def test_run_as_new_image_without_valid_current_result_uses_automatic_window(monkeypatch):
+	"""A deleted or invalid prior image cannot supply its old window to a new result."""
+	from types import SimpleNamespace
+	from plugins.virtRTG.gui import propVirtualXRay as panel_module
+
+	virtual_xray = VirtualXRay()
+	virtual_xray.label = "missing-result"
+	virtual_xray.last_raw_projection = np.asarray([[4.0, 8.0]], dtype=np.float32)
+	deleted = DetectorImage(array=np.asarray([[0.0, 1.0]], dtype=np.float32))
+	deleted.presentation_window_center = 100.0
+	deleted.presentation_window_width = 20.0
+	virtual_xray.last_projection_image = deleted
+	workspace = SimpleNamespace(m_data=[])
+	main_window = SimpleNamespace(
+		workspace=workspace,
+		dock={"workspace": SimpleNamespace(refreshAll=lambda: None)},
+	)
+	application = SimpleNamespace(mainWin=main_window)
+	application.addObject = lambda image: workspace.m_data.append(image)
+	monkeypatch.setattr(panel_module, "AP", application)
+	panel = SimpleNamespace(
+		_is_image_in_workspace=lambda obj: obj in workspace.m_data,
+		_projection_image_label=lambda obj, existing=None: panel_module.PropVirtualXRay._projection_image_label(panel, obj, existing),
+		_refresh_image_viewers=lambda obj: None,
+	)
+
+	new_image = panel_module.PropVirtualXRay._display_image_array(
+		panel, virtual_xray, auto_window=True, create_new_image=True,
+	)
+	assert new_image is not deleted
+	assert virtual_xray.last_projection_image is new_image
+	assert workspace.m_data == [new_image]
+	assert new_image.presentation_window_center == 6.0
+	assert new_image.presentation_window_width > 0.0
+
+
+def test_simulation_failure_restores_previous_cache_and_reenables_both_actions(monkeypatch):
+	"""A failed shared simulation leaves the current result and controls intact."""
+	from types import SimpleNamespace
+	from plugins.virtRTG.gui import propVirtualXRay as panel_module
+
+	virtual_xray = VirtualXRay()
+	old_raw = np.asarray([[1.0, 2.0]], dtype=np.float32)
+	old_image = DetectorImage(array=old_raw.copy())
+	virtual_xray.last_raw_projection = old_raw
+	virtual_xray.last_projection_image = old_image
+	workspace = SimpleNamespace(m_data=[old_image])
+	main_window = SimpleNamespace(workspace=workspace)
+	application = SimpleNamespace(mainWin=main_window)
+	application.updateAllViews = lambda: None
+	monkeypatch.setattr(panel_module, "AP", application)
+	monkeypatch.setattr(panel_module.QApplication, "processEvents", lambda *args: None)
+	monkeypatch.setattr(panel_module.QApplication, "setOverrideCursor", lambda *args: None)
+	monkeypatch.setattr(panel_module.QApplication, "restoreOverrideCursor", lambda: None)
+	monkeypatch.setattr(panel_module.QMessageBox, "critical", lambda *args: None)
+
+	class _Control:
+		def __init__(self):
+			self.enabled = True
+			self.visible = False
+			self.value = None
+		def setValue(self, value): self.value = value
+		def setVisible(self, value): self.visible = value
+		def setEnabled(self, value): self.enabled = value
+		def isEnabled(self): return self.enabled
+
+	def fail_after_partial_update(**_kwargs):
+		virtual_xray.last_raw_projection = np.asarray([[99.0]], dtype=np.float32)
+		virtual_xray.last_projection_image = DetectorImage()
+		raise RuntimeError("failed projection")
+
+	virtual_xray.project_and_cache = fail_after_partial_update
+	panel = SimpleNamespace(
+		_projection_running=False,
+		obj_ref=lambda: virtual_xray,
+		progressBar=_Control(),
+		runSimulationButton=_Control(),
+		runAsNewImageButton=_Control(),
+		updateDisplayButton=_Control(),
+		openDetectorImageButton=_Control(),
+		exportProjectionButton=_Control(),
+		exportSourcesButton=_Control(),
+		_freeze_gl_viewers=lambda: [],
+		_set_render_info_text=lambda _text: None,
+	)
+	panel_module.PropVirtualXRay._execute_simulation(panel, create_new_image=True)
+
+	assert virtual_xray.last_raw_projection is old_raw
+	assert virtual_xray.last_projection_image is old_image
+	assert workspace.m_data == [old_image]
+	assert panel.runSimulationButton.enabled is True
+	assert panel.runAsNewImageButton.enabled is True
+	assert panel._projection_running is False
 
 
 def test_detector_image_defaults_roundtrip_preserves_exposure_fusion_settings(tmp_path):
@@ -890,7 +1336,9 @@ def test_virtual_xray_scene_sources_use_active_motion_frame_by_default():
 	child_transform.addChild(volume)
 	volume.m_volume = np.zeros((1, 1, 1), dtype=np.float32)
 	volume.shape = volume.m_volume.shape
-	volume.metadata = []
+	volume.metadata = volume._build_metadata_for_grid(
+		np.zeros(3), np.eye(3), np.ones(3), volume.m_volume.shape,
+	)
 
 	sources = virtual_xray.scene_sources()
 	mesh_sources = [source for source in sources if hasattr(source, "mesh") and source.mesh is mesh]
@@ -943,6 +1391,16 @@ def test_virtual_xray_scene_sources_expand_all_frames_when_requested():
 	expected1[:3, 3] = [110.5, 200.0, 300.0]
 	assert np.allclose(mesh_sources[0].global_transform, expected0, atol=1e-6)
 	assert np.allclose(mesh_sources[1].global_transform, expected1, atol=1e-6)
+	capture = virtual_xray.project_capture(return_stats=True)
+	assert [entry.source_index for entry in capture.source_projections] == [0, 1]
+	assert [entry.label for entry in capture.source_projections] == [
+		"Mesh [frame 000]", "Mesh [frame 001]",
+	]
+	assert [entry["source_index"] for entry in capture.stats.per_source_stats] == [0, 1]
+	assert np.array_equal(capture.line_integral_image, sum(
+		(entry.line_integral_image for entry in capture.source_projections),
+		np.zeros_like(capture.line_integral_image),
+	))
 
 
 def test_virtual_xray_scene_source_groups_expand_single_motion_into_all_frames():

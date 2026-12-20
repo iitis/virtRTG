@@ -1,5 +1,42 @@
 # Changelog
 
+## 1.21.1
+
+- Correct acquisition precision, analytic-BVH closed-solid boundary ownership and parallel-landmark projection. The experimental projected-intersection backend retains exact-edge limitations.
+- Historical development verification: 342 tests passed, 5 skipped and 10 subtests; not a new public-snapshot test run.
+
+## 1.21.0
+
+- Bounded joint technical validation of the host/plugin pair with pyDpVision 1.89.2. DetectorImage is intentionally skipped in ATMDL; use NPZ for detector-result persistence. These checks do not establish clinical or general radiometric validity.
+
+## 1.20.0
+
+- Define additive primary transport and source-local material windows; do not infer exclusive material occupancy, deduplicate anatomy, or normalize source weights. Prefer Siddon for piecewise-constant voxel attenuation fields.
+
+## 1.19.0
+
+- Preserve occurrence-index identity through capture, statistics, cache and per-source exports; correct generic source-local midpoint quadrature and shared package validation.
+
+## 1.18.1
+
+- Improve projected mesh raster performance and progress reporting, preserve display windows and support independent new result images.
+
+## 1.18.0
+
+- Correct shared mesh crossing and shell rules, including signed solid intervals, endpoint ownership and geometric-face oblique shell paths. Invalid topology is outside the supported solid contract.
+
+## 1.17.0
+
+- Correct centered half-open voxel support, Siddon and sampled-field integration, per-volume contribution isolation and work statistics. Very short sampled intervals and cubic coefficient memory remain bounded limitations.
+
+## 1.16.0
+
+- Correct cone-beam detector endpoint clipping.
+
+## 1.15.0–1.11.0
+
+- Diagnostic and validation milestones covering device integration, simplified physics, numerical accuracy, performance and headless workflows; these audits did not by themselves establish deployment or clinical readiness.
+
 ## 0.10.0
 
 - Added shared native voxel storage for `int16`, `uint16`, and `float32`

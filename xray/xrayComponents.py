@@ -76,7 +76,7 @@ class XRayTube:
 			raise ValueError("The current projector requires focal positions in virtual_xray_ref_mm.")
 		if len(samples.positions_mm) != 1:
 			raise ValueError("The current projector supports exactly one focal position.")
-		return np.asarray(samples.positions_mm[0], dtype=np.float32)
+		return np.asarray(samples.positions_mm[0], dtype=np.float64)
 
 
 @dataclass(frozen=True)
@@ -131,7 +131,7 @@ physically positioned collimation for independent source origins.
 	def exposure_mask(self, detector_pixel_centers_ref=None, focal_position_ref_mm=None, detector_shape_hw=None):
 		"""Calculate the vectorized ideal rectangular exposure mask in reference space.
 
-		The production mask retains its float32 projection arithmetic and inclusive
+		The production mask uses float64 projection arithmetic and inclusive
 		field-edge comparisons. Detector-grid construction remains projector-owned.
 		"""
 		if not self.enabled:
@@ -143,17 +143,24 @@ physically positioned collimation for independent source origins.
 			return np.ones(centers.shape[:-1], dtype=bool)
 		if self.beam_geometry is None:
 			raise ValueError("Physical collimation is enabled but no directional beam geometry is available.")
-		centers = np.asarray(detector_pixel_centers_ref, dtype=np.float32)
+		centers = np.asarray(detector_pixel_centers_ref, dtype=np.float64)
 		if centers.shape[-1:] != (3,):
 			raise ValueError("detector pixel centers must end in a three-vector axis")
 		beam = self.beam_geometry
-		rays = centers - np.asarray(focal_position_ref_mm, dtype=np.float32)
-		axis = np.asarray(beam.beam_axis_ref, dtype=np.float32)
-		horizontal = np.asarray(beam.beam_horizontal_ref, dtype=np.float32)
-		vertical = np.asarray(beam.beam_vertical_ref, dtype=np.float32)
+		rays = centers - np.asarray(focal_position_ref_mm, dtype=np.float64)
+		axis = np.asarray(beam.beam_axis_ref, dtype=np.float64)
+		horizontal = np.asarray(beam.beam_horizontal_ref, dtype=np.float64)
+		vertical = np.asarray(beam.beam_vertical_ref, dtype=np.float64)
 		forward = np.einsum("...i,i->...", rays, axis)
 		limit_u = forward * (beam.field_width_cm * 5.0 / beam.field_reference_distance_mm)
 		limit_v = forward * (beam.field_height_cm * 5.0 / beam.field_reference_distance_mm)
+		transverse_u = np.einsum("...i,i->...", rays, horizontal)
+		transverse_v = np.einsum("...i,i->...", rays, vertical)
+		boundary_scale = np.maximum.reduce((
+			np.abs(forward), np.abs(transverse_u), np.abs(transverse_v),
+			np.abs(limit_u), np.abs(limit_v), np.ones_like(forward),
+		))
+		boundary_tolerance = 64.0 * np.finfo(np.float64).eps * boundary_scale
 		return ((forward > 0.0)
-			& (np.abs(np.einsum("...i,i->...", rays, horizontal)) <= limit_u)
-			& (np.abs(np.einsum("...i,i->...", rays, vertical)) <= limit_v))
+			& (np.abs(transverse_u) <= limit_u + boundary_tolerance)
+			& (np.abs(transverse_v) <= limit_v + boundary_tolerance))

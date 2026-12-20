@@ -17,8 +17,8 @@ import pydicom
 from scipy.ndimage import map_coordinates
 
 from dpVision import Mesh, Volumetric
-from .xraySource import XRaySampleSource, VolumetricXRaySource
-from .xrayTransport import XRayTransportModel
+from .xraySource import MeshXRaySource, XRaySampleSource, VolumetricXRaySource
+from .xrayTransport import XRayTransportModel, source_display_label
 from .xrayDetector import XRayDetector
 
 from .xrayPresentation import XRayPresentationModel
@@ -38,20 +38,20 @@ def _ray_box_intersections_vectorized(ray_origins, ray_directions, box_min, box_
 	`docs/THIRD_PARTY_ATTRIBUTION.md` in this plugin for the
 	algorithm-level attribution note.
 	"""
-	ray_origins = np.asarray(ray_origins, dtype=np.float32)
-	ray_directions = np.asarray(ray_directions, dtype=np.float32)
-	box_min = np.asarray(box_min, dtype=np.float32)
-	box_max = np.asarray(box_max, dtype=np.float32)
+	ray_origins = np.asarray(ray_origins, dtype=np.float64)
+	ray_directions = np.asarray(ray_directions, dtype=np.float64)
+	box_min = np.asarray(box_min, dtype=np.float64)
+	box_max = np.asarray(box_max, dtype=np.float64)
 
 	n = ray_origins.shape[0]
-	t_start = np.full(n, -np.inf, dtype=np.float32)
-	t_end = np.full(n, np.inf, dtype=np.float32)
+	t_start = np.full(n, -np.inf, dtype=np.float64)
+	t_end = np.full(n, np.inf, dtype=np.float64)
 	hit_mask = np.ones(n, dtype=bool)
 
 	for axis in range(3):
 		d = ray_directions[:, axis]
 		o = ray_origins[:, axis]
-		parallel = np.abs(d) <= 1e-8
+		parallel = d == 0.0
 		nonparallel = ~parallel
 		hit_mask &= ~(parallel & ((o < box_min[axis]) | (o > box_max[axis])))
 		safe_d = np.where(nonparallel, d, 1.0)
@@ -70,16 +70,16 @@ def _ray_box_intersections_vectorized(ray_origins, ray_directions, box_min, box_
 
 def _ray_planar_slab_intersections_vectorized(ray_origins, ray_directions, slab_origin, slab_axis, slab_min, slab_max):
 	"""Intersect N rays with one infinite planar slab defined in axis coordinates."""
-	ray_origins = np.asarray(ray_origins, dtype=np.float32)
-	ray_directions = np.asarray(ray_directions, dtype=np.float32)
-	slab_origin = np.asarray(slab_origin, dtype=np.float32)
+	ray_origins = np.asarray(ray_origins, dtype=np.float64)
+	ray_directions = np.asarray(ray_directions, dtype=np.float64)
+	slab_origin = np.asarray(slab_origin, dtype=np.float64)
 	slab_axis = _normalize_vector(slab_axis)
 	slab_min = float(slab_min)
 	slab_max = float(slab_max)
 
 	n = ray_origins.shape[0]
-	t_start = np.full(n, -np.inf, dtype=np.float32)
-	t_end = np.full(n, np.inf, dtype=np.float32)
+	t_start = np.full(n, -np.inf, dtype=np.float64)
+	t_end = np.full(n, np.inf, dtype=np.float64)
 	hit_mask = np.ones(n, dtype=bool)
 
 	offsets = ray_origins - slab_origin[np.newaxis, :]
@@ -96,15 +96,15 @@ def _ray_planar_slab_intersections_vectorized(ray_origins, ray_directions, slab_
 		t1 = (slab_max - s0[nonparallel]) / ds_safe
 		t_near = np.minimum(t0, t1)
 		t_far = np.maximum(t0, t1)
-		t_start[nonparallel] = t_near.astype(np.float32)
-		t_end[nonparallel] = t_far.astype(np.float32)
+		t_start[nonparallel] = t_near
+		t_end[nonparallel] = t_far
 
 	hit_mask &= t_end >= t_start
 	return t_start, t_end, hit_mask
 
 def _identity_matrix():
 	"""Return a 4x4 identity matrix used as a default homogeneous transform."""
-	return np.eye(4, dtype=np.float32)
+	return np.eye(4, dtype=np.float64)
 
 
 @dataclass
@@ -200,7 +200,7 @@ class XRayProjectionGeometry:
 			raise ValueError("detector_shape_hw must contain positive height and width.")
 
 		normal = _normalize_vector(detector_normal_ref)
-		up = np.asarray(detector_up_ref, dtype=np.float32)
+		up = np.asarray(detector_up_ref, dtype=np.float64)
 		up = up - normal * float(np.dot(up, normal))
 		up = _normalize_vector(up)
 		u_axis = _normalize_vector(np.cross(up, normal))
@@ -230,16 +230,16 @@ class XRayProjectionGeometry:
 
 		detector_u_ref = u_axis * pixel_size_u
 		detector_v_ref = v_axis * pixel_size_v
-		detector_center_ref = np.asarray(detector_center_ref, dtype=np.float32)
+		detector_center_ref = np.asarray(detector_center_ref, dtype=np.float64)
 		detector_origin_ref = (
 			detector_center_ref
 			- detector_u_ref * (float(width - 1) / 2.0)
 			- detector_v_ref * (float(height - 1) / 2.0)
 		)
 		return cls(
-			detector_origin_ref=detector_origin_ref.astype(np.float32),
-			detector_u_ref=detector_u_ref.astype(np.float32),
-			detector_v_ref=detector_v_ref.astype(np.float32),
+			detector_origin_ref=detector_origin_ref.astype(np.float64),
+			detector_u_ref=detector_u_ref.astype(np.float64),
+			detector_v_ref=detector_v_ref.astype(np.float64),
 			detector_shape_hw=[height, width],
 			step_mm=float(step_mm),
 			source_position_ref=source_position_ref,
@@ -255,8 +255,8 @@ class XRayProjectionGeometry:
 	def detector_pixel_size_mm_uv(self):
 		"""Return detector pixel pitch along the `u` and `v` detector axes."""
 		return (
-			float(np.linalg.norm(np.asarray(self.detector_u_ref, dtype=np.float32))),
-			float(np.linalg.norm(np.asarray(self.detector_v_ref, dtype=np.float32))),
+			float(np.linalg.norm(np.asarray(self.detector_u_ref, dtype=np.float64))),
+			float(np.linalg.norm(np.asarray(self.detector_v_ref, dtype=np.float64))),
 		)
 
 	def detector_size_mm_hw(self):
@@ -269,16 +269,16 @@ class XRayProjectionGeometry:
 		"""Return the detector center point expressed in the geometry reference frame."""
 		height, width = int(self.detector_shape_hw[0]), int(self.detector_shape_hw[1])
 		return (
-			np.asarray(self.detector_origin_ref, dtype=np.float32)
-			+ np.asarray(self.detector_u_ref, dtype=np.float32) * (float(width - 1) / 2.0)
-			+ np.asarray(self.detector_v_ref, dtype=np.float32) * (float(height - 1) / 2.0)
-		).astype(np.float32)
+			np.asarray(self.detector_origin_ref, dtype=np.float64)
+			+ np.asarray(self.detector_u_ref, dtype=np.float64) * (float(width - 1) / 2.0)
+			+ np.asarray(self.detector_v_ref, dtype=np.float64) * (float(height - 1) / 2.0)
+		).astype(np.float64)
 
 	def detector_normal_ref_vector(self):
 		"""Return the detector plane normal vector derived from the `u` and `v` axes."""
 		return _normalize_vector(np.cross(
-			np.asarray(self.detector_u_ref, dtype=np.float32),
-			np.asarray(self.detector_v_ref, dtype=np.float32),
+			np.asarray(self.detector_u_ref, dtype=np.float64),
+			np.asarray(self.detector_v_ref, dtype=np.float64),
 		))
 
 	def is_cone_beam(self):
@@ -313,7 +313,7 @@ class XRayProjectionGeometry:
 	def effective_depth_window_origin_ref(self):
 		"""Return the planar depth-window origin or a detector-centred default."""
 		if self.depth_window_origin_ref is not None:
-			return np.asarray(self.depth_window_origin_ref, dtype=np.float32)
+			return np.asarray(self.depth_window_origin_ref, dtype=np.float64)
 		return self.detector_center_ref_point()
 
 	def effective_depth_window_axis_ref(self):
@@ -339,9 +339,9 @@ class XRayProjectionGeometry:
 			raise ValueError("Either source_position_ref or ray_direction_ref must be provided.")
 		if self.source_position_ref is not None and self.ray_direction_ref is not None:
 			raise ValueError("Geometry must define either source_position_ref or ray_direction_ref, not both.")
-		if np.linalg.norm(np.asarray(self.detector_u_ref, dtype=np.float32)) <= 1e-8:
+		if np.linalg.norm(np.asarray(self.detector_u_ref, dtype=np.float64)) <= 1e-8:
 			raise ValueError("detector_u_ref must have a non-zero length.")
-		if np.linalg.norm(np.asarray(self.detector_v_ref, dtype=np.float32)) <= 1e-8:
+		if np.linalg.norm(np.asarray(self.detector_v_ref, dtype=np.float64)) <= 1e-8:
 			raise ValueError("detector_v_ref must have a non-zero length.")
 		depth_mode = self.normalized_depth_window_mode()
 		depth_limits = self.depth_window_limits_mm()
@@ -354,7 +354,7 @@ class XRayProjectionGeometry:
 		if depth_mode not in {"ray", "planar"}:
 			raise ValueError("depth_window_mode must be one of: 'ray', 'planar'.")
 		if depth_mode == "planar":
-			if np.linalg.norm(np.asarray(self.effective_depth_window_axis_ref(), dtype=np.float32)) <= 1e-8:
+			if np.linalg.norm(np.asarray(self.effective_depth_window_axis_ref(), dtype=np.float64)) <= 1e-8:
 				raise ValueError("depth_window_axis_ref must have a non-zero length for planar depth windows.")
 
 
@@ -669,8 +669,8 @@ class XRayProjectionQualityProfile:
 			geometry = replace(
 				geometry,
 				detector_shape_hw=[height, width],
-				detector_u_ref=np.asarray(geometry.detector_u_ref, dtype=np.float32) * float(downsample),
-				detector_v_ref=np.asarray(geometry.detector_v_ref, dtype=np.float32) * float(downsample),
+				detector_u_ref=np.asarray(geometry.detector_u_ref, dtype=np.float64) * float(downsample),
+				detector_v_ref=np.asarray(geometry.detector_v_ref, dtype=np.float64) * float(downsample),
 			)
 		if self.step_mm is not None:
 			geometry = replace(geometry, step_mm=float(self.step_mm))
@@ -894,13 +894,20 @@ class XRayProjector:
 		self.detector = XRayDetector() if detector is None else detector
 
 	def scene_bounds_world(self):
-		"""Return the world-space AABB covering every source registered in the projector."""
+		"""Return the scene AABB, or None when every source has empty support."""
 		mins = []
 		maxs = []
 		for source in self.sample_sources:
-			source_min, source_max = source.bounds_world()
-			mins.append(np.asarray(source_min, dtype=np.float32))
-			maxs.append(np.asarray(source_max, dtype=np.float32))
+			bounds = source.bounds_world()
+			if bounds is None:
+				continue
+			source_min, source_max = bounds
+			if source_min is None or source_max is None:
+				continue
+			mins.append(np.asarray(source_min, dtype=np.float64))
+			maxs.append(np.asarray(source_max, dtype=np.float64))
+		if not mins:
+			return None
 		return np.min(np.stack(mins, axis=0), axis=0), np.max(np.stack(maxs, axis=0), axis=0)
 
 	def _detector_pixel_world(self, geometry, reference_transform, row_idx, col_idx):
@@ -972,25 +979,32 @@ class XRayProjector:
 		tube_model, collimator_model = self._runtime_components(geometry, tube_model, collimator_model)
 		is_cone_beam = geometry.is_cone_beam()
 		focal_position_ref = tube_model.focal_position_mm() if is_cone_beam else None
-		reference_transform = np.eye(4, dtype=np.float32) if reference_transform is None else np.asarray(reference_transform, dtype=np.float32)
+		reference_transform = np.eye(4, dtype=np.float64) if reference_transform is None else np.asarray(reference_transform, dtype=np.float64)
 		if reference_transform.shape != (4, 4):
 			raise ValueError("reference_transform must be a 4x4 homogeneous matrix.")
 
-		scene_min_world, scene_max_world = self.scene_bounds_world()
+		scene_bounds = self.scene_bounds_world()
 		height, width = int(geometry.detector_shape_hw[0]), int(geometry.detector_shape_hw[1])
 		n_pixels = height * width
 		step_mm = float(geometry.step_mm)
+		allow_point_mesh_contacts = any(
+			isinstance(source, MeshXRaySource) and source.mode == "shell"
+			for source in self.sample_sources
+		)
+		def _valid_candidate_intervals(starts, ends):
+			positive = ends > starts
+			return positive | ((ends == starts) if allow_point_mesh_contacts else False)
 		start_time = perf_counter()
 		_phase_timings: dict = {}
 		_per_source_stats: list = []
 
 		# Build all detector pixel centers (H*W, 3)
-		detector_origin_world = _transform_point(reference_transform, geometry.detector_origin_ref).astype(np.float32)
-		detector_u_world = _transform_direction(reference_transform, geometry.detector_u_ref).astype(np.float32)
-		detector_v_world = _transform_direction(reference_transform, geometry.detector_v_ref).astype(np.float32)
+		detector_origin_world = _transform_point(reference_transform, geometry.detector_origin_ref)
+		detector_u_world = _transform_direction(reference_transform, geometry.detector_u_ref)
+		detector_v_world = _transform_direction(reference_transform, geometry.detector_v_ref)
 		col_grid, row_grid = np.meshgrid(
-			np.arange(width, dtype=np.float32),
-			np.arange(height, dtype=np.float32),
+			np.arange(width, dtype=np.float64),
+			np.arange(height, dtype=np.float64),
 		)
 		pixel_centers = (
 			detector_origin_world
@@ -1000,21 +1014,45 @@ class XRayProjector:
 
 		# Build per-ray origins and normalized directions (H*W, 3)
 		if is_cone_beam:
-			source_world = _transform_point(reference_transform, focal_position_ref).astype(np.float32)
-			ray_origins = np.empty((n_pixels, 3), dtype=np.float32)
+			source_world = _transform_point(reference_transform, focal_position_ref)
+			ray_origins = np.empty((n_pixels, 3), dtype=np.float64)
 			ray_origins[:] = source_world
 			raw_dirs = pixel_centers - source_world
-			source_to_detector_distance_mm = np.linalg.norm(raw_dirs, axis=1).astype(np.float32)
+			source_to_detector_distance_mm = np.linalg.norm(raw_dirs, axis=1)
 			norms = np.linalg.norm(raw_dirs, axis=1, keepdims=True)
 			ray_directions = raw_dirs / np.maximum(norms, 1e-8)
 		else:
 			ray_dir_world = _normalize_vector(
 				_transform_direction(reference_transform, geometry.ray_direction_ref)
-			).astype(np.float32)
+			)
 			ray_origins = pixel_centers
-			ray_directions = np.empty((n_pixels, 3), dtype=np.float32)
+			ray_directions = np.empty((n_pixels, 3), dtype=np.float64)
 			ray_directions[:] = ray_dir_world
 			source_to_detector_distance_mm = None
+		# These bounds describe physical ray ownership. Scene AABB intervals below
+		# only select broad-phase candidate rays and must not decide whether a
+		# numerically adjacent surface hit belongs to the source-to-detector path.
+		ownership_t_starts = np.zeros(n_pixels, dtype=np.float64)
+		if is_cone_beam:
+			# Mesh intersections receive the same float64 direction as the
+			# integration path. Parameterize the physical detector endpoint by that ray's
+			# intersection with the detector plane; this plane parameter avoids a separately rounded norm.
+			# Euclidean distance can fall just short of an endpoint crossing.
+			detector_plane_normal = np.cross(
+				detector_u_world.astype(np.float64), detector_v_world.astype(np.float64),
+			)
+			endpoint_numerator = float(np.dot(
+				(detector_origin_world - source_world).astype(np.float64), detector_plane_normal,
+			))
+			endpoint_denominator = ray_directions.astype(np.float64) @ detector_plane_normal
+			ownership_t_ends = np.full(n_pixels, np.inf, dtype=np.float64)
+			valid_plane_rays = np.abs(endpoint_denominator) > 1e-14
+			ownership_t_ends[valid_plane_rays] = endpoint_numerator / endpoint_denominator[valid_plane_rays]
+			ownership_t_ends[~valid_plane_rays] = np.asarray(
+				source_to_detector_distance_mm[~valid_plane_rays], dtype=np.float64,
+			)
+		else:
+			ownership_t_ends = np.full(n_pixels, np.inf, dtype=np.float64)
 
 		_phase_timings["ray_setup"] = float(perf_counter() - start_time)
 
@@ -1025,9 +1063,9 @@ class XRayProjector:
 			# Both detector sample positions and beam frame are in reference coordinates;
 			# projection transforms are deliberately not applied a second time here.
 			pixel_centers_ref = (
-				np.asarray(geometry.detector_origin_ref, dtype=np.float32)
-				+ np.asarray(geometry.detector_u_ref, dtype=np.float32) * col_grid[:, :, np.newaxis]
-				+ np.asarray(geometry.detector_v_ref, dtype=np.float32) * row_grid[:, :, np.newaxis]
+				np.asarray(geometry.detector_origin_ref, dtype=np.float64)
+				+ np.asarray(geometry.detector_u_ref, dtype=np.float64) * col_grid[:, :, np.newaxis]
+				+ np.asarray(geometry.detector_v_ref, dtype=np.float64) * row_grid[:, :, np.newaxis]
 			)
 		exposure_mask = collimator_model.exposure_mask(
 			pixel_centers_ref,
@@ -1035,14 +1073,29 @@ class XRayProjector:
 			detector_shape_hw=(height, width),
 		)
 
-		# Vectorized AABB intersection for all rays
+		# Empty sources have no physical AABB. Preserve that distinction and
+		# mark every ray inactive instead of inventing a zero-sized scene box.
 		_t_aabb_start = perf_counter()
-		t_starts, t_ends, hit_mask = _ray_box_intersections_vectorized(
-			ray_origins, ray_directions, scene_min_world, scene_max_world,
-		)
+		if scene_bounds is None:
+			t_starts = np.zeros(n_pixels, dtype=np.float64)
+			t_ends = np.zeros(n_pixels, dtype=np.float64)
+			hit_mask = np.zeros(n_pixels, dtype=bool)
+			mesh_candidate_mask = np.zeros(n_pixels, dtype=bool)
+		else:
+			scene_min_world, scene_max_world = scene_bounds
+			t_starts, t_ends, hit_mask = _ray_box_intersections_vectorized(
+				ray_origins, ray_directions, scene_min_world, scene_max_world,
+			)
 		hit_mask &= exposure_mask.reshape(-1)
+		mesh_candidate_mask = hit_mask.copy()
 		t_starts = np.maximum(t_starts, 0.0)
-		hit_mask &= t_ends > t_starts
+		if is_cone_beam:
+			# Cone rays end at their own detector pixel, not at an on-axis SID.
+			# The distance was computed from the effective runtime focal point above.
+			t_ends = np.minimum(t_ends, source_to_detector_distance_mm)
+		# Preserve point contacts as broad-phase candidates (not positive-length
+		# material intervals); discrete mesh shells may cross a planar AABB there.
+		hit_mask &= _valid_candidate_intervals(t_starts, t_ends)
 		_phase_timings["aabb_intersection"] = float(perf_counter() - _t_aabb_start)
 
 		_t_depth_start = perf_counter()
@@ -1052,16 +1105,18 @@ class XRayProjector:
 			depth_start, depth_end = depth_limits
 			t_starts = np.maximum(t_starts, depth_start)
 			t_ends = np.minimum(t_ends, depth_end)
-			hit_mask &= t_ends > t_starts
+			ownership_t_starts = np.maximum(ownership_t_starts, depth_start)
+			ownership_t_ends = np.minimum(ownership_t_ends, depth_end)
+			hit_mask &= _valid_candidate_intervals(t_starts, t_ends)
 		elif depth_mode == "planar" and depth_limits is not None:
 			depth_origin_world = _transform_point(
 				reference_transform,
 				geometry.effective_depth_window_origin_ref(),
-			).astype(np.float32)
+			)
 			depth_axis_world = _normalize_vector(_transform_direction(
 				reference_transform,
 				geometry.effective_depth_window_axis_ref(),
-			)).astype(np.float32)
+			))
 			depth_start, depth_end = depth_limits
 			slab_t_starts, slab_t_ends, slab_hit_mask = _ray_planar_slab_intersections_vectorized(
 				ray_origins,
@@ -1073,17 +1128,54 @@ class XRayProjector:
 			)
 			t_starts = np.maximum(t_starts, slab_t_starts)
 			t_ends = np.minimum(t_ends, slab_t_ends)
-			hit_mask &= slab_hit_mask & (t_ends > t_starts)
+			# Mesh surface ownership uses float64 plane parameters consistent with
+			# triangle intersections. Volumetric clipping retains the established
+			# float32 slab bounds above.
+			mesh_origins64 = ray_origins.astype(np.float64)
+			mesh_directions64 = ray_directions.astype(np.float64)
+			depth_origin64 = depth_origin_world.astype(np.float64)
+			depth_axis64 = depth_axis_world.astype(np.float64)
+			mesh_s0 = (mesh_origins64 - depth_origin64) @ depth_axis64
+			mesh_ds = mesh_directions64 @ depth_axis64
+			mesh_nonparallel = np.abs(mesh_ds) > 1e-14
+			mesh_parallel_inside = (
+				(~mesh_nonparallel)
+				& (mesh_s0 >= depth_start)
+				& (mesh_s0 <= depth_end)
+			)
+			mesh_candidate_mask &= mesh_nonparallel | mesh_parallel_inside
+			mesh_t0 = np.full(n_pixels, -np.inf, dtype=np.float64)
+			mesh_t1 = np.full(n_pixels, np.inf, dtype=np.float64)
+			mesh_t0[mesh_nonparallel] = (
+				depth_start - mesh_s0[mesh_nonparallel]
+			) / mesh_ds[mesh_nonparallel]
+			mesh_t1[mesh_nonparallel] = (
+				depth_end - mesh_s0[mesh_nonparallel]
+			) / mesh_ds[mesh_nonparallel]
+			mesh_slab_starts = np.minimum(mesh_t0, mesh_t1)
+			mesh_slab_ends = np.maximum(mesh_t0, mesh_t1)
+			ownership_t_starts = np.maximum(ownership_t_starts, mesh_slab_starts)
+			ownership_t_ends = np.minimum(ownership_t_ends, mesh_slab_ends)
+			hit_mask &= slab_hit_mask & _valid_candidate_intervals(t_starts, t_ends)
 
 		_phase_timings["depth_clipping"] = float(perf_counter() - _t_depth_start)
+		# Mesh rasterisation must use the same runtime focal point as the rays.
+		# Keep the caller's immutable configuration untouched.
+		transport_geometry = (
+			replace(geometry, source_position_ref=np.asarray(focal_position_ref, dtype=np.float64).copy())
+			if is_cone_beam else geometry
+		)
 		transport_result = self.transport_model.integrate(
-			geometry=geometry,
+			geometry=transport_geometry,
 			physics_model=physics_model,
 			reference_transform=reference_transform,
 			ray_origins=ray_origins,
 			ray_directions=ray_directions,
 			t_starts=t_starts,
 			t_ends=t_ends,
+			ownership_t_starts=ownership_t_starts,
+			ownership_t_ends=ownership_t_ends,
+			mesh_candidate_mask=mesh_candidate_mask,
 			hit_mask=hit_mask,
 			hit_indices=np.where(hit_mask)[0],
 			detector_shape_hw=(height, width),
@@ -1111,13 +1203,7 @@ class XRayProjector:
 		source_projections = []
 		projection_mode_name = "cone" if geometry.is_cone_beam() else "parallel"
 		for source_index, source in enumerate(self.sample_sources):
-			source_label = getattr(source, "projection_label", None)
-			if source_label is None:
-				source_label = getattr(
-					getattr(source, "mesh", None) or getattr(source, "volumetric", None),
-					"label",
-					type(source).__name__,
-				)
+			source_label = source_display_label(source)
 			source_line_integral = per_source_projection_flat[source_index].reshape(height, width).astype(np.float32, copy=True)
 			source_detector_image = physics_model.integral_to_image(
 				per_source_projection_flat[source_index],
@@ -1127,7 +1213,7 @@ class XRayProjector:
 			).reshape(height, width).astype(np.float32, copy=False)
 			source_projections.append(XRaySourceProjection(
 				source_index=int(source_index),
-				label=str(source_label),
+				label=source_label,
 				source_type=type(source).__name__,
 				line_integral_image=source_line_integral,
 				detector_image=source_detector_image,

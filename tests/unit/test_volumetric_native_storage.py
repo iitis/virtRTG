@@ -26,17 +26,29 @@ def _volume(values):
 	return volume
 
 
-def _legacy_sample(values, points_xyz, order, fill_value):
-	coords = np.asarray(points_xyz, dtype=np.float64).T[[2, 1, 0]]
-	return map_coordinates(
-		values.astype(np.float32), coords, order=order, mode="constant",
-		cval=fill_value, output=np.float32, prefilter=True,
-	)
+def _centered_support_sample(values, points_xyz, order, fill_value):
+	"""Independent native-storage reference for centered support and edge extension."""
+	points = np.asarray(points_xyz, dtype=np.float64)
+	shape_xyz = np.asarray(values.shape[::-1], dtype=np.float64)
+	inside = np.all((points >= -0.5) & (points < shape_xyz - 0.5), axis=1)
+	result = np.full(len(points), fill_value, dtype=np.float32)
+	coords_xyz = np.clip(points[inside], 0.0, shape_xyz - 1.0)
+	if order == 0:
+		idx = np.floor(coords_xyz + 0.5).astype(np.intp)
+		result[inside] = values[idx[:, 2], idx[:, 1], idx[:, 0]].astype(np.float32)
+	else:
+		coords = coords_xyz.T[[2, 1, 0]]
+		result[inside] = map_coordinates(
+			values.astype(np.float32), coords, order=order,
+			mode="constant" if order == 3 else "nearest",
+			output=np.float32, prefilter=True,
+		)
+	return result
 
 
 @pytest.mark.parametrize("dtype", [np.int16, np.uint16, np.float32, np.float64, np.int32])
 @pytest.mark.parametrize("interpolation,order", [("nearest", 0), ("linear", 1), ("cubic", 3)])
-def test_native_sampling_matches_legacy_float32_conversion(dtype, interpolation, order):
+def test_native_sampling_matches_centered_support_float32_conversion(dtype, interpolation, order):
 	rng = np.random.default_rng(20261207)
 	if dtype is np.int16:
 		values = rng.integers(-32768, 32768, (9, 10, 11), dtype=np.int16)
@@ -53,7 +65,7 @@ def test_native_sampling_matches_legacy_float32_conversion(dtype, interpolation,
 	fill = -1000.25
 	source = VolumetricXRaySource(_volume(values), interpolation=interpolation, fill_value=fill)
 	actual = source.sample_scalar_world(points)
-	expected = _legacy_sample(values, points, order, fill)
+	expected = _centered_support_sample(values, points, order, fill)
 	assert np.array_equal(actual, expected, equal_nan=True)
 	expected_dtype = np.dtype(dtype) if dtype in (np.int16, np.uint16, np.float32) else np.dtype(np.float32)
 	assert source._volume.dtype == expected_dtype
@@ -89,7 +101,7 @@ def test_noncontiguous_storage_is_sampled_and_siddon_indexed_without_flattening_
 	points = np.array([[0.5, 1.0, 1.5], [6.0, 5.0, 4.0]], dtype=np.float32)
 	assert np.array_equal(
 		sampling.sample_scalar_world(points),
-		_legacy_sample(values, points, 1, float(values.min())),
+		_centered_support_sample(values, points, 1, float(values.min())),
 	)
 
 
@@ -273,5 +285,5 @@ def test_nonfinite_sampling_matches_legacy_conversion(dtype, interpolation, orde
 	], dtype=np.float32)
 	source = VolumetricXRaySource(_volume(values), interpolation=interpolation)
 	actual = source.sample_scalar_world(points)
-	expected = _legacy_sample(values, points, order, -1000.0)
+	expected = _centered_support_sample(values, points, order, -1000.0)
 	assert np.array_equal(actual, expected, equal_nan=True)

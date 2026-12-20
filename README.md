@@ -9,7 +9,7 @@ A single scene may combine CT/CBCT volumes, segmented structures, surface meshes
 ## Capabilities
 
 - Cone-beam and parallel-beam geometry, configurable detector dimensions and pixel spacing, depth clipping, quality profiles, and geometry presets.
-- Volumetric sampling and Siddon-style voxel traversal; analytic ray–triangle and experimental detector-space mesh backends.
+- Centered-cell support for explicit orthogonal regular G1 volumes, with robust half-open nearest ownership, edge-extended linear/cubic reconstruction, source-local midpoint quadrature or Siddon-style traversal; analytic ray–triangle and detector-space mesh backends.
 - Native `int16`, `uint16` and `float32` voxel storage shared with the host without an additional full-volume adapter copy. Other dtypes retain the float32 conversion path; inactive preprocessing avoids full-volume statistics estimation.
 - Configurable scalar-to-attenuation mapping, primary line integrals and simplified Beer–Lambert intensity conversion; optional material response and distance-related terms.
 - Independent rectangular beam orientation and field size, steering and roll; optional physical collimation for cone-beam projections.
@@ -26,7 +26,7 @@ git clone https://github.com/iitis/virtRTG.git plugins/virtRTG
 python -m pip install -r plugins/virtRTG/requirements.txt
 ```
 
-If that directory already exists, use the existing plugin checkout instead of cloning over it. Install the host's own dependencies first and use its Python environment. The plugin requirements include NumPy, SciPy, OpenCV, pydicom, PyOpenGL, PyQt5 and websockets. A minimum compatible host revision has not been established for this snapshot; use a host providing the required scene objects, parser extensions and plugin interfaces.
+If that directory already exists, use the existing plugin checkout instead of cloning over it. Install the host's own dependencies first and use its Python environment. The plugin requirements include NumPy, SciPy, OpenCV, pydicom, PyOpenGL, PyQt5 and websockets. The frozen research configuration F1 uses pyDpVision 1.89.2 with VirtRTG 1.21.1; a minimum compatible host version has not been established.
 
 Start the host from its root:
 
@@ -90,9 +90,19 @@ See [architecture](docs/ARCHITECTURE.md), [presentation-layer documentation (Pol
 
 The repository includes numerical regression tests, scene and projection-package round trips, Qt property-panel checks, and device-link tests. Run them in a compatible host checkout as described in [tests/README.md](tests/README.md). Synthetic demos and performance helpers are in `benchmark.py`.
 
-This snapshot represents version 0.10.0. The volumetric preparation and storage changes were checked with numerical regression and synthetic performance measurements. The earlier device-driven acquisition (0.7.0) was manually checked only; automated verification of the full browser-to-plugin path remains incomplete. See [CHANGELOG.md](CHANGELOG.md).
+Version 1.21.1 completes the frozen F1 pair with pyDpVision 1.89.2. It includes centered half-open voxel support, Siddon traversal, sampled-field integration, source-occurrence identity, mesh and shell boundary corrections, acquisition precision and parallel-landmark projection corrections. Primary transport is additive; exclusive occupancy must be handled during scene preparation. The experimental projected mesh backend has finite-precision edge limitations. Cubic sampling uses a projection-local full-volume float64 coefficient grid, and extremely short positive intervals can round to an excluded support face. See [CHANGELOG.md](CHANGELOG.md) for milestones and limitations.
+
+Run the plugin tests from the configured host checkout as shown in [tests/README.md](tests/README.md). The earlier device-driven acquisition (0.7.0) was manually checked only; automated verification of the full browser-to-plugin path remains incomplete.
 
 The model is deliberately simplified: it does not provide calibrated photon counts, realistic focal-spot blur, scatter or detector noise. Material mappings and some mesh backends are experimental. Film-like presentation and exposure fusion are visualization operations, not additional physical exposures. No clinical validation is claimed.
+
+### Mesh and thin-shell projection
+
+Closed solid meshes use oriented geometric crossings to form interior ray intervals, then clip those intervals to the physical half-ray and configured depth window. Scene AABBs select broad-phase candidate rays but do not determine mesh surface ownership. Mesh detector endpoints use the ray's detector-plane parameter in float64 so a surface on the endpoint remains owned despite a separately rounded float32 distance; volumetric integration retains its accepted interval preparation. This supports rays that begin inside a mesh and depth windows wholly inside it. The solid contract is limited to valid, closed, consistently outward-oriented, non-self-intersecting meshes, including disjoint components. Invalid topology, nested or overlapping components in one mesh, and general affine transformations are outside this model.
+
+Both mesh backends use the same thin-shell approximation. For each distinct surface crossing, the path length is `shell_thickness_mm / max(abs(dot(n, d)), 0.08)`, where `n` is the normalized geometric face normal and `d` is the normalized ray direction. Crossings at either physical interval endpoint are included. Shared coplanar triangle-edge hits count once. For shells, ambiguous noncoplanar coincident hits select the most transverse face, then the lowest triangle index. Solid crossing clusters with coherent transverse face signs, including triangulation vertices and non-coplanar edges, remain valid transitions. Tangent or unresolved mixed-sign clusters and vertex contacts with tangent or mixed incident-face signs are treated as uncertain. Concave or non-manifold coincident topology is not given a general inside/outside repair. Coplanar rays without a discrete crossing contribute nothing.
+
+This changes the previous BVH shell model, which used constant effective path length per crossing. Oblique BVH shell results may change, as may projected results where interpolated vertex normals were used. This remains a surface approximation and does not integrate an extruded or finite-thickness shell volume. The legacy `xray_projected_min_abs_cos` setting rejects shell crossings consistently in both backends and does not filter solid crossings. The projected backend falls back to BVH only when mesh geometry intersects its projection singularity plane or contains the runtime focal point within its bounds; capture statistics report the effective backend and reason. Optional projected diagnostics store shell path lengths in millimetres, including the configured shell thickness, and export the analytic comparison path map when enabled.
 
 ## Related research
 

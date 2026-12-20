@@ -268,14 +268,14 @@ class VirtualXRay(Object):
 		super().__init__(parent)
 		self.label = "VirtualXRay"
 
-		self.detector_center_ref = np.array([0.0, 0.0, 180.0], dtype=np.float32)
-		self.detector_normal_ref = np.array([0.0, 0.0, -1.0], dtype=np.float32)
-		self.detector_up_ref = np.array([0.0, 1.0, 0.0], dtype=np.float32)
+		self.detector_center_ref = np.array([0.0, 0.0, 180.0], dtype=np.float64)
+		self.detector_normal_ref = np.array([0.0, 0.0, -1.0], dtype=np.float64)
+		self.detector_up_ref = np.array([0.0, 1.0, 0.0], dtype=np.float64)
 		self.detector_shape_hw = [512, 512]
 		self.detector_pixel_size_mm = [0.4, 0.4]
 
-		self.source_position_ref = np.array([0.0, 0.0, -220.0], dtype=np.float32)
-		self.ray_direction_ref = np.array([0.0, 0.0, 1.0], dtype=np.float32)
+		self.source_position_ref = np.array([0.0, 0.0, -220.0], dtype=np.float64)
+		self.ray_direction_ref = np.array([0.0, 0.0, 1.0], dtype=np.float64)
 		self.projection_mode = "cone"
 		self.directional_beam_geometry = None
 		self._collimation_reference_geometry = None
@@ -285,8 +285,8 @@ class VirtualXRay(Object):
 		self.step_mm = 1.0
 		self.depth_window_mode = "off"
 		self.depth_window_mm = [0.0, 0.0]
-		self.depth_window_origin_ref = np.array([0.0, 0.0, 0.0], dtype=np.float32)
-		self.depth_window_axis_ref = np.array([0.0, 0.0, 1.0], dtype=np.float32)
+		self.depth_window_origin_ref = np.array([0.0, 0.0, 0.0], dtype=np.float64)
+		self.depth_window_axis_ref = np.array([0.0, 0.0, 1.0], dtype=np.float64)
 		self.last_line_integral_projection = None
 		self.last_raw_projection = None
 		self.last_source_projections = []
@@ -351,7 +351,7 @@ class VirtualXRay(Object):
 
 	def reference_transform(self):
 		"""Return the global transform of this scene node used as a local X-ray reference frame."""
-		return np.asarray(self.getGlobalTransformation(), dtype=np.float32)
+		return np.asarray(self.getGlobalTransformation(), dtype=np.float64)
 
 	def export_scene_description(self, path, parent_widget=None, interactive=False):
 		"""Save one simplified, plugin-local scene description to an XML file."""
@@ -370,9 +370,9 @@ class VirtualXRay(Object):
 		if not hasattr(self, "depth_window_mm"):
 			self.depth_window_mm = [0.0, 0.0]
 		if not hasattr(self, "depth_window_origin_ref"):
-			self.depth_window_origin_ref = np.array([0.0, 0.0, 0.0], dtype=np.float32)
+			self.depth_window_origin_ref = np.array([0.0, 0.0, 0.0], dtype=np.float64)
 		if not hasattr(self, "depth_window_axis_ref"):
-			self.depth_window_axis_ref = np.array([0.0, 0.0, 1.0], dtype=np.float32)
+			self.depth_window_axis_ref = np.array([0.0, 0.0, 1.0], dtype=np.float64)
 		if not hasattr(self, "motion_frame_mode"):
 			self.motion_frame_mode = "active"
 
@@ -425,7 +425,7 @@ class VirtualXRay(Object):
 		projection pipeline can either use the currently active animation key or
 		build alternate source groups for selected frame indices.
 		"""
-		transform_relative = np.eye(4, dtype=np.float32)
+		transform_relative = np.eye(4, dtype=np.float64)
 		node = child
 		while node is not None and node is not self:
 			transform_relative = self._local_xray_transform_for_node(
@@ -442,24 +442,24 @@ class VirtualXRay(Object):
 			return self._motion_frame_transform(node, frame_index=frame_index)
 		matrix = getattr(node, "matrix", None)
 		if matrix is None:
-			return np.eye(4, dtype=np.float32)
-		matrix = np.asarray(matrix, dtype=np.float32)
+			return np.eye(4, dtype=np.float64)
+		matrix = np.asarray(matrix, dtype=np.float64)
 		if matrix.shape != (4, 4):
-			return np.eye(4, dtype=np.float32)
+			return np.eye(4, dtype=np.float64)
 		return matrix
 
 	def _motion_frame_transform(self, motion, frame_index=0):
 		"""Return the selected `Motion` frame transform as a homogeneous matrix."""
 		if not isinstance(motion, Motion) or motion.size() <= 0:
-			return np.eye(4, dtype=np.float32)
+			return np.eye(4, dtype=np.float64)
 		frame = motion.frame(frame_index)
 		frame_transform = getattr(frame, "transform", None)
 		matrix = getattr(frame_transform, "matrix", None)
 		if matrix is None:
-			return np.eye(4, dtype=np.float32)
-		matrix = np.asarray(matrix, dtype=np.float32)
+			return np.eye(4, dtype=np.float64)
+		matrix = np.asarray(matrix, dtype=np.float64)
 		if matrix.shape != (4, 4):
-			return np.eye(4, dtype=np.float32)
+			return np.eye(4, dtype=np.float64)
 		return matrix
 
 	def _iter_descendants(self, node=None):
@@ -672,7 +672,7 @@ class VirtualXRay(Object):
 			depth_axis_ref = self._projection_axis_ref()
 		elif depth_mode == "planar_custom":
 			geometry_depth_mode = "planar"
-			depth_axis_ref = np.asarray(self.depth_window_axis_ref, dtype=np.float32)
+			depth_axis_ref = np.asarray(self.depth_window_axis_ref, dtype=np.float64)
 		return XRayProjectionGeometry.from_detector_pose(
 			detector_center_ref=self.detector_center_ref,
 			detector_normal_ref=self.detector_normal_ref,
@@ -890,7 +890,7 @@ class VirtualXRay(Object):
 			raise KeyError(f"Unknown geometry preset: {preset_name}")
 		for attr_name, attr_value in preset.items():
 			if attr_name.endswith("_ref"):
-				setattr(self, attr_name, np.asarray(attr_value, dtype=np.float32))
+				setattr(self, attr_name, np.asarray(attr_value, dtype=np.float64))
 			elif attr_name in {"detector_shape_hw"}:
 				setattr(self, attr_name, [int(attr_value[0]), int(attr_value[1])])
 			elif attr_name in {"detector_pixel_size_mm"}:
@@ -908,7 +908,7 @@ class VirtualXRay(Object):
 			geometry=self._build_geometry(collimator),
 			physics_model=self.build_physics_model(),
 			presentation_model=None,
-			reference_transform=np.eye(4, dtype=np.float32),
+			reference_transform=np.eye(4, dtype=np.float64),
 			quality_profile=self.quality_profile(),
 			tube_model=tube,
 			collimator_model=collimator,
@@ -1212,7 +1212,7 @@ class VirtualXRay(Object):
 								elif layer["stage"] == "line_integral":
 									self.last_line_integral_projection = np.asarray(layer_array, dtype=np.float32)
 							elif layer["role"] == "per_source":
-								source_index = int(layer.get("source_index", 0) or 0)
+								source_index = DetectorImage._package_source_index(layer)
 								existing = next((item for item in self.last_source_projections if int(item.source_index) == source_index), None)
 								if existing is None:
 									existing = XRaySourceProjection(
@@ -1316,6 +1316,14 @@ class VirtualXRay(Object):
 		"""Restore cached detector buffers from one serialized payload mapping."""
 		self._ensure_projection_cache_defaults()
 		payload = {} if payload is None else dict(payload)
+		payload_sources = list(payload.get("source_projections", []))
+		resolved_sources = [
+			(int(item.get("source_index", index)), item)
+			for index, item in enumerate(payload_sources)
+		]
+		indices = [index for index, _item in resolved_sources]
+		if len(indices) != len(set(indices)):
+			raise ValueError("Projection cache contains duplicate source_index attribution.")
 		raw_projection = payload.get("raw_projection", None)
 		line_integral_projection = payload.get("line_integral_projection", None)
 		exposure_mask = payload.get("exposure_mask", None)
@@ -1331,7 +1339,7 @@ class VirtualXRay(Object):
 		if self.last_raw_projection is None and self.last_line_integral_projection is not None:
 			self.last_raw_projection = self._line_integral_to_detector_image(self.last_line_integral_projection)
 		self.last_source_projections = []
-		for source_payload in payload.get("source_projections", []):
+		for source_index, source_payload in resolved_sources:
 			source_raw = source_payload.get("raw_projection", None)
 			source_line = source_payload.get("line_integral_projection", None)
 			source_raw_array = (
@@ -1347,7 +1355,7 @@ class VirtualXRay(Object):
 			if source_raw_array is None or source_line_array is None:
 				continue
 			self.last_source_projections.append(XRaySourceProjection(
-				source_index=int(source_payload.get("source_index", len(self.last_source_projections))),
+				source_index=source_index,
 				label=str(source_payload.get("label", f"source_{len(self.last_source_projections)}")),
 				source_type=str(source_payload.get("source_type", "unknown")),
 				line_integral_image=source_line_array,

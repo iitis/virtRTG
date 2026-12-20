@@ -17,6 +17,7 @@ from plugins.virtRTG.xray.xrayHelpers import (
 	_transform_direction,
 	_transform_point,
 )
+from plugins.virtRTG.xray.xrayProjection import XRayProjectionGeometry
 
 
 class _FakeColor:
@@ -203,13 +204,63 @@ def test_projection_context_reports_parallel_beam_and_cone_beam_edge_statuses():
 	assert projected["status"] == "projected"
 	assert projected["detector_pixel_uv"] == (1.0, 2.0)
 	assert bool(projected["in_bounds"]) is True
-	assert behind["status"] == "behind_ray_origin"
-	assert bool(behind["visible"]) is False
+	assert behind["status"] == "projected"
+	assert behind["detector_pixel_uv"] == (1.0, 2.0)
+	assert bool(behind["visible"]) is True
 	assert out_of_bounds["status"] == "projected"
 	assert bool(out_of_bounds["in_bounds"]) is False
 	assert invalid_direction["status"] == "invalid_direction"
 	assert parallel_to_detector["status"] == "parallel_to_detector"
 	assert at_source["status"] == "at_source"
+	cone_behind = cone_context.project_reference_point([0.0, 0.0, -6.0])
+	assert cone_behind["status"] == "behind_ray_origin"
+
+
+def test_parallel_landmarks_project_on_physical_lines_for_neutral_oblique_and_transformed_geometry():
+	"""Map parallel landmarks to the detector plane without directed-ray rejection."""
+	def geometry(detector_center, direction):
+		return XRayProjectionGeometry.from_detector_pose(
+			detector_center_ref=detector_center,
+			detector_normal_ref=[0.0, 0.0, 1.0],
+			detector_up_ref=[0.0, 1.0, 0.0],
+			detector_shape_hw=[5, 5],
+			detector_pixel_size_mm=1.0,
+			ray_direction_ref=direction,
+		)
+
+	neutral = XRayAnnotationProjectionContext(
+		geometry=geometry([0.0, 0.0, 0.0], [0.0, 0.0, 1.0]),
+		reference_transform=np.eye(4, dtype=np.float64),
+	)
+	neutral_result = neutral.project_reference_point([1.0, 2.0, 5.0])
+	assert neutral_result["status"] == "projected"
+	assert neutral_result["detector_pixel_uv"] == (3.0, 4.0)
+	assert bool(neutral_result["in_bounds"]) is True
+
+	oblique = XRayAnnotationProjectionContext(
+		geometry=geometry([0.0, 0.0, 0.0], [1.0, 0.0, 1.0]),
+		reference_transform=np.eye(4, dtype=np.float64),
+	)
+	oblique_result = oblique.project_reference_point([5.0, -2.0, 5.0])
+	assert oblique_result["status"] == "projected"
+	assert oblique_result["detector_pixel_uv"] == (2.0, 0.0)
+	np.testing.assert_allclose(oblique_result["detector_point_ref"], [0.0, -2.0, 0.0])
+
+	transform = np.eye(4, dtype=np.float64)
+	transform[:3, 3] = [10.0, -4.0, 7.0]
+	transformed = XRayAnnotationProjectionContext(
+		geometry=geometry([10.0, -4.0, 7.0], [1.0, 0.0, 1.0]),
+		reference_transform=np.eye(4, dtype=np.float64),
+		object_transform_resolver=lambda _obj: transform,
+	)
+	transformed_result = transformed.project_reference_point(
+		transformed.object_point_to_reference(None, [5.0, -2.0, 5.0])
+	)
+	assert transformed_result["status"] == "projected"
+	assert transformed_result["detector_pixel_uv"] == (2.0, 0.0)
+	np.testing.assert_allclose(
+		transformed_result["detector_point_ref"], [10.0, -6.0, 7.0],
+	)
 
 
 def test_overlay_projectors_build_cross_and_polyline_items():
